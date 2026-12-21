@@ -1,0 +1,94 @@
+# `ws://` and `wss://` URLs for the WebSocket client.
+
+## A parsed WebSocket URL.
+pub type Url(
+  ## True for `wss://`.
+  tls: Bool,
+  host: String,
+  port: Int,
+  ## Request-target, at least `/`.
+  target: String,
+  ## Host header value (`example.com` or `example.com:8443`).
+  host_header: String,
+) derive Eq, Show
+
+## Why parsing stopped.
+pub error UrlError(message: String) derive Show
+
+## Reads `ws://host[:port][/path][?query]` or `wss://...`. Default ports are 80 and 443. A missing
+## path becomes `/`. Userinfo (`user@`) is rejected. IPv6 hosts are not supported in this
+## prototype.
+pub fn parse(s: String) -> Url fails UrlError {
+  (tls, rest) = if s.starts_with("ws://") {
+    (False, drop_prefix(s, "ws://"))
+  } else if s.starts_with("wss://") {
+    (True, drop_prefix(s, "wss://"))
+  } else {
+    fail UrlError(message: "URL must start with ws:// or wss://")
+  }
+  if rest.contains("@") {
+    fail UrlError(message: "userinfo is not supported")
+  }
+  (authority, path_query) = split_authority(rest)
+  if authority.byte_size() == 0 { fail UrlError(message: "missing host") }
+  (host, port) = split_host_port(authority, if tls { 443 } else { 80 })
+  target = if path_query.byte_size() == 0 { "/" } else { path_query }
+  host_header = if (tls && port == 443) || (!tls && port == 80) {
+    host
+  } else {
+    "#{host}:#{port}"
+  }
+  Url(tls:, host:, port:, target:, host_header:)
+}
+
+fn split_authority(rest: String) -> (String, String) {
+  find_code(rest, 0x2F) match {
+    Some(i) -> (take_codes(rest, i), drop_codes(rest, i))
+    None -> find_code(rest, 0x3F) match {
+      Some(i) -> (take_codes(rest, i), "/#{drop_codes(rest, i)}")
+      None    -> (rest, "")
+    }
+  }
+}
+
+fn split_host_port(authority: String, default_port: Int) -> (String, Int) fails UrlError {
+  if authority.starts_with("[") {
+    fail UrlError(message: "IPv6 hosts are not supported yet")
+  }
+  find_code(authority, 0x3A) match {
+    None -> (authority, default_port)
+    Some(i) -> {
+      host = take_codes(authority, i)
+      port_text = drop_codes(authority, i + 1)
+      if host.byte_size() == 0 { fail UrlError(message: "missing host") }
+      port = Int.parse(port_text) escape {
+        ParseError(_) -> fail UrlError(message: "port is not a number")
+      }
+      if port < 1 || port > 65535 { fail UrlError(message: "port out of range") }
+      (host, port)
+    }
+  }
+}
+
+fn drop_prefix(s: String, prefix: String) -> String {
+  drop_codes(s, prefix.code_points().length())
+}
+
+fn find_code(s: String, code: Int) -> Option[Int] {
+  s.code_points().enumerate().filter_map(|entry| {
+    (i, c) = entry
+    if c == code { Some(i) } else { None }
+  }).head()
+}
+
+fn take_codes(s: String, n: Int) -> String {
+  from_codes(s.code_points().take(n))
+}
+
+fn drop_codes(s: String, n: Int) -> String {
+  from_codes(s.code_points().drop(n))
+}
+
+fn from_codes(cs: List[Int]) -> String {
+  cs.map(|c| String.from_code_point(c).or("")).join("")
+}

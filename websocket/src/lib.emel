@@ -1,0 +1,344 @@
+# RFC 6455 WebSocket client over `Transport`, with an effect API and a bounded receive queue.
+#
+# ```emela
+# import Websocket
+# import Websocket.{WebSocket}
+# import Message
+# import Event
+# import Transport.{SystemTransport}
+# import Std.Tcp.{SystemTcp}
+# import Std.Random.{SystemRandom}
+#
+# with SystemTcp, SystemTransport, SystemRandom {
+#   Websocket.open("ws://example.com/chat", || {
+#     ws <- WebSocket
+#     ws.send(Message.Text("hi"))
+#     ws.receive()
+#   })
+# }
+# ```
+#
+# Concurrency uses `Queue` and `Task.Group`. Handlers call `resume` once and never store it.
+# For tests without the network, use `MockTransport` and `State[MockWorld]`.
+
+import Std.Bytes.{Bytes}
+import Std.Queue.{Queue, QueueClosed}
+import Std.Task.{Task}
+import Std.Random.{Random}
+import Std.Tcp.{Verify}
+import Frame
+import Handshake
+import Url
+import Message
+import Event
+import Transport.{
+  Transport,
+  Conn,
+  TransportError,
+  SystemTransport,
+  MockTransport,
+  MockWorld,
+  empty_world,
+  preload,
+  preload_eof,
+  push,
+  push_eof,
+  take_written,
+  is_tls,
+  DEFAULT_VERIFY,
+}
+
+## A failure of the WebSocket client.
+pub error WsError(message: String) derive Show
+
+## The open socket: send, receive, and close. Receive waits on a bounded queue (backpressure).
+pub effect WebSocket {
+  ## The next reassembled event. Fails when the socket is closed and the queue is empty.
+  suspend fn receive() -> Event.Event fails WsError
+  ## Sends a data or control message (client frames are masked).
+  suspend fn send(message: Message.Message) -> () fails WsError
+  ## Sends a Close frame and closes the outbound stream.
+  suspend fn close(code: Int, reason: String) -> () fails WsError
+}
+
+## Connects to `url` (`ws://` or `wss://`), runs the HTTP Upgrade handshake, then runs `body`
+## with `WebSocket`. Reader and writer tasks share bounded queues. Ping is answered with Pong
+## automatically; a peer Close is answered and ends the receive stream.
+pub fn open[A, E, R](url: String, body: fn() -> A fails E uses { WebSocket, R }) -> A
+  fails WsError | E
+  uses { Transport, Random, Async, R } {
+  open_with(url, 32, 32, DEFAULT_VERIFY, body)
+}
+
+## Like `open`, with explicit queue capacities and TLS verification.
+pub fn open_with[A, E, R](
+  url: String,
+  inbox_capacity: Int,
+  outbox_capacity: Int,
+  verify: Verify,
+  body: fn() -> A fails E uses { WebSocket, R },
+) -> A
+  fails WsError | E
+  uses { Transport, Random, Async, R } {
+  parsed = Url.parse(url) escape {
+    Url.UrlError(message:) -> fail WsError(message:)
+  }
+  t <- Transport
+  conn = t.connect(parsed.host, parsed.port) escape {
+    TransportError(message:) -> fail WsError(message:)
+  }
+  if parsed.tls {
+    t.upgrade_tls(conn, parsed.host, verify) escape {
+      TransportError(message:) -> fail WsError(message:)
+    }
+  }
+  offer = Handshake.client_offer(parsed.host_header, parsed.target)
+  t.write(conn, offer.request) escape {
+    TransportError(message:) -> fail WsError(message:)
+  }
+  (head, leftover) = read_http_head(conn, Bytes.empty())
+  head_text = head.decode_utf8() match {
+    Some(s) -> s
+    None    -> fail WsError(message: "handshake response is not UTF-8")
+  }
+  Handshake.validate_response(head_text, offer.key) escape {
+    Handshake.HandshakeError(message:) -> fail WsError(message:)
+  }
+  with incoming = Queue[Event.Event](capacity: inbox_capacity), outgoing = Queue[Frame.Frame](
+    capacity: outbox_capacity,
+  ), tasks = Task.Group {
+    tasks.start(|| {
+      read_loop(conn, leftover, None, Bytes.empty(), incoming, outgoing)
+      incoming.close()
+    })
+    tasks.start(|| write_loop(conn, outgoing))
+    with Socket(incoming:, outgoing:) {
+      body()
+    }
+  }
+}
+
+## Reads until `\r\n\r\n` without consuming the bytes that follow (leftover is returned).
+pub fn read_http_head(conn: Conn, pending: Bytes) -> (Bytes, Bytes)
+  fails WsError
+  uses { Transport } {
+  Handshake.split_head(pending) match {
+    Some(parts) -> parts
+    None -> {
+      t <- Transport
+      chunk = t.read(conn, 4096) escape {
+        TransportError(message:) -> fail WsError(message:)
+      }
+      chunk match {
+        None       -> fail WsError(message: "connection closed during handshake")
+        Some(more) -> read_http_head(conn, pending.append(more))
+      }
+    }
+  }
+}
+
+handler Socket(incoming: use Queue[Event.Event], outgoing: use Queue[Frame.Frame]): WebSocket {
+  init(incoming: use Queue[Event.Event], outgoing: use Queue[Frame.Frame]) {
+    Self(incoming:, outgoing:)
+  }
+
+  suspend fn receive(resume) {
+    event = {
+      self.incoming.take()
+    } escape {
+      QueueClosed -> fail WsError(message: "WebSocket is closed")
+    }
+    resume(event)
+  }
+  suspend fn send(message, resume) {
+    frame = message_frame(message)
+    {
+      self.outgoing.offer(frame)
+    } escape {
+      QueueClosed -> fail WsError(message: "WebSocket is closed")
+    }
+    resume(())
+  }
+  suspend fn close(code, reason, resume) {
+    {
+      self.outgoing.offer(Frame.Close(code:, reason:))
+    } escape {
+      QueueClosed -> ()
+    }
+    self.outgoing.close()
+    resume(())
+  }
+}
+
+fn message_frame(message: Message.Message) -> Frame.Frame {
+  message match {
+    Message.Text(s)   -> Frame.Text(fin: True, payload: Bytes.encode_utf8(s))
+    Message.Binary(b) -> Frame.Binary(fin: True, payload: b)
+    Message.Ping(b)   -> Frame.Ping(payload: b)
+    Message.Pong(b)   -> Frame.Pong(payload: b)
+  }
+}
+
+fn write_loop(conn: Conn, outgoing: use Queue[Frame.Frame]) -> ()
+  fails WsError
+  uses { Transport, Random, Async } {
+  frame = {
+    Some(outgoing.take())
+  } escape {
+    QueueClosed -> None
+  }
+  frame match {
+    None -> {
+      t <- Transport
+      t.close(conn)
+    }
+    Some(f) -> {
+      bytes = Frame.encode(f)
+      t <- Transport
+      t.write(conn, bytes) escape {
+        TransportError(message:) -> fail WsError(message:)
+      }
+      write_loop(conn, outgoing)
+    }
+  }
+}
+
+fn read_loop(
+  conn: Conn,
+  pending: Bytes,
+  partial: Option[Int],
+  acc: Bytes,
+  incoming: use Queue[Event.Event],
+  outgoing: use Queue[Frame.Frame],
+) -> ()
+  fails WsError
+  uses { Transport, Async } {
+  Frame.try_decode(pending) escape {
+    Frame.FrameError(message:) -> fail WsError(message:)
+  } match {
+    None -> {
+      t <- Transport
+      chunk = t.read(conn, 65536) escape {
+        TransportError(message:) -> fail WsError(message:)
+      }
+      chunk match {
+        # Peer finished sending: end the read loop so the inbox can close.
+        None -> ()
+        Some(more) -> if more.is_empty() {
+          # A zero-length read is not EOF; ask again.
+          read_loop(conn, pending, partial, acc, incoming, outgoing)
+        } else {
+          read_loop(conn, pending.append(more), partial, acc, incoming, outgoing)
+        }
+      }
+    }
+    Some(decoded) -> {
+      (frame, rest) = decoded
+      handle_frame(conn, frame, rest, partial, acc, incoming, outgoing)
+    }
+  }
+}
+
+fn handle_frame(
+  conn: Conn,
+  frame: Frame.Frame,
+  rest: Bytes,
+  partial: Option[Int],
+  acc: Bytes,
+  incoming: use Queue[Event.Event],
+  outgoing: use Queue[Frame.Frame],
+) -> ()
+  fails WsError
+  uses { Transport, Async } {
+  frame match {
+    Frame.Ping(payload:) -> {
+      try_offer_frame(outgoing, Frame.Pong(payload:))
+      try_offer_event(incoming, Event.Ping(payload))
+      read_loop(conn, rest, partial, acc, incoming, outgoing)
+    }
+    Frame.Pong(payload:) -> {
+      try_offer_event(incoming, Event.Pong(payload))
+      read_loop(conn, rest, partial, acc, incoming, outgoing)
+    }
+    Frame.Close(code:, reason:) -> {
+      try_offer_frame(outgoing, Frame.Close(code:, reason:))
+      outgoing.close()
+      try_offer_event(incoming, Event.Close(code:, reason:))
+      ()
+    }
+    Frame.Text(fin:, payload:) -> {
+      if partial != None {
+        fail WsError(message: "data frame while a fragmented message is open")
+      }
+      finish_or_continue(conn, rest, incoming, outgoing, 1, fin, payload)
+    }
+    Frame.Binary(fin:, payload:) -> {
+      if partial != None {
+        fail WsError(message: "data frame while a fragmented message is open")
+      }
+      finish_or_continue(conn, rest, incoming, outgoing, 2, fin, payload)
+    }
+    Frame.Continuation(fin:, payload:) -> {
+      partial match {
+        None -> fail WsError(message: "continuation without a starting frame")
+        Some(op) -> {
+          combined = acc.append(payload)
+          finish_or_continue(conn, rest, incoming, outgoing, op, fin, combined)
+        }
+      }
+    }
+  }
+}
+
+fn finish_or_continue(
+  conn: Conn,
+  rest: Bytes,
+  incoming: use Queue[Event.Event],
+  outgoing: use Queue[Frame.Frame],
+  opcode: Int,
+  fin: Bool,
+  payload: Bytes,
+) -> ()
+  fails WsError
+  uses { Transport, Async } {
+  if fin {
+    emit_data(incoming, opcode, payload)
+    read_loop(conn, rest, None, Bytes.empty(), incoming, outgoing)
+  } else {
+    read_loop(conn, rest, Some(opcode), payload, incoming, outgoing)
+  }
+}
+
+fn emit_data(incoming: use Queue[Event.Event], opcode: Int, payload: Bytes) -> ()
+  fails WsError
+  uses { Async } {
+  event = if opcode == 1 {
+    payload.decode_utf8() match {
+      Some(s) -> Event.Text(s)
+      None    -> fail WsError(message: "text message is not valid UTF-8")
+    }
+  } else {
+    Event.Binary(payload)
+  }
+  {
+    incoming.offer(event)
+  } escape {
+    QueueClosed -> fail WsError(message: "WebSocket is closed")
+  }
+}
+
+fn try_offer_frame(outgoing: use Queue[Frame.Frame], frame: Frame.Frame) -> () uses { Async } {
+  {
+    outgoing.offer(frame)
+  } escape {
+    QueueClosed -> ()
+  }
+}
+
+fn try_offer_event(incoming: use Queue[Event.Event], event: Event.Event) -> () uses { Async } {
+  {
+    incoming.offer(event)
+  } escape {
+    QueueClosed -> ()
+  }
+}

@@ -1,0 +1,43 @@
+import Std.Exit.{Exit, Success, Failure}
+import Url
+import Url.{Url}
+
+fn parsed(s: String) -> Option[Url] {
+  Exit.attempt(|| Url.parse(s)) match {
+    Success(u) -> Some(u)
+    Failure(_) -> None
+  }
+}
+
+@test
+fn parses_ws_defaults() {
+  assert parsed("ws://example.com/chat")
+    == Some(
+      Url(tls: False, host: "example.com", port: 80, target: "/chat", host_header: "example.com"),
+    )
+}
+
+@test
+fn parses_wss_with_port_and_query() {
+  assert parsed("wss://example.com:8443/socket?x=1")
+    == Some(
+      Url(
+        tls: True,
+        host: "example.com",
+        port: 8443,
+        target: "/socket?x=1",
+        host_header: "example.com:8443",
+      ),
+    )
+}
+
+@test
+fn missing_path_becomes_slash() {
+  assert parsed("ws://localhost:9000").map(|u| u.target) == Some("/")
+}
+
+@test
+fn rejects_non_ws_schemes() {
+  assert parsed("http://example.com/") == None
+  assert parsed("wss:/missing") == None
+}

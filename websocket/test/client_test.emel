@@ -1,0 +1,159 @@
+import Std.Bytes.{Bytes}
+import Std.State.{State}
+import Std.Random.{Random}
+import Lib
+import Lib.{WebSocket}
+import Message
+import Event
+import Frame
+import Handshake
+import Transport.{MockTransport, Transport, empty_world, preload, preload_eof, take_written, is_tls}
+
+handler FixedRandom: Random {
+  fn int() {
+    st <- State[List[Int]]
+    st.get() match {
+      [n, ..rest] -> {
+        st.set(rest)
+        n
+      }
+      [] -> 0x11111111
+    }
+  }
+  fn float() { 0.0 }
+}
+
+fn server_101(key: String, trailing: Bytes) -> Bytes {
+  accept = Handshake.accept_value(key)
+  head = Bytes.encode_utf8(
+    String.concat(
+      [
+        "HTTP/1.1 101 Switching Protocols\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        "Sec-WebSocket-Accept: #{accept}\r\n",
+        "\r\n",
+      ],
+    ),
+  )
+  head.append(trailing)
+}
+
+@test
+fn open_exchanges_text_over_mock_transport() {
+  key = {
+    (k, _) = State.run([1, 2, 3, 4], || with FixedRandom { Handshake.fresh_key() })
+    k
+  }
+  peer_text = Frame.encode_unmasked(Frame.Text(fin: True, payload: Bytes.encode_utf8("pong")))
+  response = server_101(key, peer_text)
+
+  (got, world) = State.run(empty_world(), || {
+    preload(response)
+    preload_eof()
+    (event, _) = State.run([1, 2, 3, 4], || {
+      with FixedRandom, MockTransport {
+        Lib.open("ws://example.com/echo", || {
+          ws <- WebSocket
+          ws.send(Message.Text("ping"))
+          event = ws.receive()
+          ws.close(1000, "")
+          event
+        })
+      }
+    })
+    event
+  })
+
+  assert got == Event.Text("pong")
+  written = {
+    (bytes, _) = State.run(world, || take_written(1))
+    bytes
+  }
+  Handshake.split_head(written) match {
+    None -> assert False
+    Some(parts) -> {
+      (head, _) = parts
+      text = head.decode_utf8().or("")
+      assert text.contains("GET /echo HTTP/1.1")
+      assert text.contains("Sec-WebSocket-Key: #{key}")
+    }
+  }
+}
+
+@test
+fn open_wss_calls_upgrade_tls() {
+  key = {
+    (k, _) = State.run([9, 8, 7, 6], || with FixedRandom { Handshake.fresh_key() })
+    k
+  }
+  close = Frame.encode_unmasked(Frame.Close(code: 1000, reason: ""))
+  response = server_101(key, close)
+  (tls, _) = State.run(empty_world(), || {
+    preload(response)
+    preload_eof()
+    (_, _) = State.run([9, 8, 7, 6], || {
+      with FixedRandom, MockTransport {
+        Lib.open("wss://secure.example/ws", || {
+          ws <- WebSocket
+          ws.receive()
+        })
+      }
+    })
+    is_tls(1)
+  })
+  assert tls
+}
+
+@test
+fn read_http_head_does_not_lose_trailing_bytes() {
+  (result, _) = State.run(empty_world(), || {
+    preload(
+      Bytes.encode_utf8(
+        String.concat(
+          [
+            "HTTP/1.1 101 Switching Protocols\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+            "\r\n",
+            "AB",
+          ],
+        ),
+      ),
+    )
+    with MockTransport {
+      t <- Transport
+      c = t.connect("localhost", 80)
+      Lib.read_http_head(c, Bytes.empty())
+    }
+  })
+  (head, rest) = result
+  assert rest.decode_utf8() == Some("AB")
+  assert head.decode_utf8().or("").ends_with("\r\n\r\n")
+}
+
+@test
+fn fragmented_message_is_reassembled() {
+  key = {
+    (k, _) = State.run([2, 2, 2, 2], || with FixedRandom { Handshake.fresh_key() })
+    k
+  }
+  part1 = Frame.encode_unmasked(Frame.Text(fin: False, payload: Bytes.encode_utf8("hel")))
+  part2 = Frame.encode_unmasked(Frame.Continuation(fin: True, payload: Bytes.encode_utf8("lo")))
+  response = server_101(key, part1.append(part2))
+  (got, _) = State.run(empty_world(), || {
+    preload(response)
+    preload_eof()
+    (event, _) = State.run([2, 2, 2, 2], || {
+      with FixedRandom, MockTransport {
+        Lib.open("ws://example.com/", || {
+          ws <- WebSocket
+          ws.receive()
+        })
+      }
+    })
+    event
+  })
+  assert got == Event.Text("hello")
+}
