@@ -1,0 +1,320 @@
+# A byte transport for the WebSocket client. `Std.Tcp.Connection` is an external host type, so
+# tests cannot implement `Tcp` itself; this effect is the mockable surface. `SystemTransport`
+# forwards to `Std.Tcp`. `MockTransport` keeps duplex buffers in `State[MockWorld]`.
+#
+# Handlers call `resume` once at the end of each operation and never store it.
+
+import Std.Bytes.{Bytes}
+import Std.Map.{Map}
+import Std.State.{State}
+import Std.Tcp.{
+  Tcp,
+  Connection,
+  HostNotFound,
+  ConnectionRefused,
+  TcpFailure,
+  ConnectionClosed,
+  TlsFailure,
+  Verify,
+  VERIFY_FULL,
+}
+
+enum ConnRepr {
+  Tcp(Connection)
+  Mock(Int)
+}
+
+## A connection opened by the `Transport` handler in scope.
+pub opaque type Conn(repr: ConnRepr)
+
+## A failure of `Transport`.
+pub error TransportError(message: String) derive Show
+
+## A TCP-like client: connect, read, write, optional TLS upgrade, close.
+pub effect Transport {
+  suspend fn connect(host: String, port: Int) -> Conn fails TransportError
+  suspend fn read(conn: Conn, max: Int) -> Option[Bytes] fails TransportError
+  suspend fn write(conn: Conn, data: Bytes) -> () fails TransportError
+  suspend fn upgrade_tls(conn: Conn, server_name: String, verify: Verify) -> ()
+    fails TransportError
+  suspend fn close(conn: Conn) -> ()
+}
+
+## Forwards to `Std.Tcp` (`with SystemTcp, SystemTransport { ... }` on JS).
+pub handler SystemTransport: Transport {
+  suspend fn connect(host, port, resume) {
+    tcp <- Tcp
+    c = {
+      tcp.connect(host, port)
+    } escape {
+      HostNotFound(host:)  -> fail TransportError(message: "host not found: #{host}")
+      ConnectionRefused(host:, port:) -> fail TransportError(
+        message: "connection refused: #{host}:#{port}",
+      )
+      TcpFailure(message:) -> fail TransportError(message:)
+    }
+    resume(Conn(repr: Tcp(c)))
+  }
+  suspend fn read(conn, max, resume) {
+    tcp <- Tcp
+    inner(conn) match {
+      Tcp(c) -> {
+        got = {
+          tcp.read(c, max)
+        } escape {
+          ConnectionClosed     -> fail TransportError(message: "connection closed")
+          TcpFailure(message:) -> fail TransportError(message:)
+        }
+        resume(got)
+      }
+      Mock(_) -> panic("SystemTransport got a mock connection")
+    }
+  }
+  suspend fn write(conn, data, resume) {
+    tcp <- Tcp
+    inner(conn) match {
+      Tcp(c) -> {
+        {
+          tcp.write(c, data)
+        } escape {
+          ConnectionClosed     -> fail TransportError(message: "connection closed")
+          TcpFailure(message:) -> fail TransportError(message:)
+        }
+        resume(())
+      }
+      Mock(_) -> panic("SystemTransport got a mock connection")
+    }
+  }
+  suspend fn upgrade_tls(conn, server_name, verify, resume) {
+    tcp <- Tcp
+    inner(conn) match {
+      Tcp(c) -> {
+        {
+          tcp.upgrade_tls(c, server_name, verify)
+        } escape {
+          ConnectionClosed     -> fail TransportError(message: "connection closed")
+          TlsFailure(message:) -> fail TransportError(message: "TLS: #{message}")
+          TcpFailure(message:) -> fail TransportError(message:)
+        }
+        resume(())
+      }
+      Mock(_) -> panic("SystemTransport got a mock connection")
+    }
+  }
+  suspend fn close(conn, resume) {
+    tcp <- Tcp
+    inner(conn) match {
+      Tcp(c) -> {
+        tcp.close(c)
+        resume(())
+      }
+      Mock(_) -> resume(())
+    }
+  }
+}
+
+## One side of a mock duplex connection.
+pub type Peer(readable: Bytes, written: Bytes, eof: Bool, tls: Bool) derive Eq, Show
+
+## The state of `MockTransport`: connection id 1, 2, ... map to peers. `preload` / `preload_eof`
+## feed the next `connect`.
+pub type MockWorld(next_id: Int, peers: Map[Int, Peer], preload: Bytes, preload_eof: Bool)
+  derive Eq, Show
+
+## An empty mock world. Use inside `State.run(empty_world(), || with MockTransport { ... })`.
+pub fn empty_world() -> MockWorld {
+  MockWorld(next_id: 1, peers: Map.empty(), preload: Bytes.empty(), preload_eof: False)
+}
+
+## Bytes the next `connect` will make readable (appended if called more than once).
+pub fn preload(data: Bytes) -> () uses { State[MockWorld] } {
+  st <- State[MockWorld]
+  w = st.get()
+  st.set(
+    MockWorld(
+      next_id: w.next_id,
+      peers: w.peers,
+      preload: w.preload.append(data),
+      preload_eof: w.preload_eof,
+    ),
+  )
+}
+
+## The next `connect` will see EOF after its preloaded bytes are read.
+pub fn preload_eof() -> () uses { State[MockWorld] } {
+  st <- State[MockWorld]
+  w = st.get()
+  st.set(MockWorld(next_id: w.next_id, peers: w.peers, preload: w.preload, preload_eof: True))
+}
+
+## Appends `data` to the bytes the client will read from connection `id`.
+pub fn push(id: Int, data: Bytes) -> () uses { State[MockWorld] } {
+  update_peer(id, |peer| {
+    Peer(readable: peer.readable.append(data), written: peer.written, eof: peer.eof, tls: peer.tls)
+  })
+}
+
+## Marks the peer finished sending on connection `id` (further reads return `None` once the
+## buffer is empty).
+pub fn push_eof(id: Int) -> () uses { State[MockWorld] } {
+  update_peer(
+    id,
+    |peer| Peer(readable: peer.readable, written: peer.written, eof: True, tls: peer.tls),
+  )
+}
+
+## The bytes the client has written on connection `id`, and clears that buffer.
+pub fn take_written(id: Int) -> Bytes uses { State[MockWorld] } {
+  st <- State[MockWorld]
+  w = st.get()
+  peer = w.peers.get(id).or(
+    Peer(readable: Bytes.empty(), written: Bytes.empty(), eof: False, tls: False),
+  )
+  st.set(
+    MockWorld(
+      next_id: w.next_id,
+      peers: w.peers.insert(
+        id,
+        Peer(readable: peer.readable, written: Bytes.empty(), eof: peer.eof, tls: peer.tls),
+      ),
+      preload: w.preload,
+      preload_eof: w.preload_eof,
+    ),
+  )
+  peer.written
+}
+
+## Whether `upgrade_tls` was called on connection `id`.
+pub fn is_tls(id: Int) -> Bool uses { State[MockWorld] } {
+  st <- State[MockWorld]
+  st.get().peers.get(id).map(|p| p.tls).or(False)
+}
+
+## In-memory transport for tests. Empty readable buffer before EOF fails with a clear error so
+## tests that forgot to `push` do not spin.
+pub handler MockTransport: Transport {
+  suspend fn connect(host, port, resume) {
+    st <- State[MockWorld]
+    w = st.get()
+    id = w.next_id
+    st.set(
+      MockWorld(
+        next_id: id + 1,
+        peers: w.peers.insert(
+          id,
+          Peer(readable: w.preload, written: Bytes.empty(), eof: w.preload_eof, tls: False),
+        ),
+        preload: Bytes.empty(),
+        preload_eof: False,
+      ),
+    )
+    resume(Conn(repr: Mock(id)))
+  }
+  suspend fn read(conn, max, resume) {
+    if max < 1 { panic("Transport.read was given max #{max}, which is less than 1") }
+    st <- State[MockWorld]
+    id = mock_id(conn)
+    peer = peer_of(st.get(), id)
+    if peer.readable.is_empty() {
+      if peer.eof {
+        resume(None)
+      } else {
+        fail TransportError(message: "mock has no bytes to read; call push first")
+      }
+    } else {
+      n = if peer.readable.size() < max { peer.readable.size() } else { max }
+      chunk = peer.readable.slice(0, n)
+      rest = peer.readable.slice(n, peer.readable.size())
+      w = st.get()
+      st.set(
+        MockWorld(
+          next_id: w.next_id,
+          peers: w.peers.insert(
+            id,
+            Peer(readable: rest, written: peer.written, eof: peer.eof, tls: peer.tls),
+          ),
+          preload: w.preload,
+          preload_eof: w.preload_eof,
+        ),
+      )
+      resume(Some(chunk))
+    }
+  }
+  suspend fn write(conn, data, resume) {
+    st <- State[MockWorld]
+    id = mock_id(conn)
+    peer = peer_of(st.get(), id)
+    w = st.get()
+    st.set(
+      MockWorld(
+        next_id: w.next_id,
+        peers: w.peers.insert(
+          id,
+          Peer(
+            readable: peer.readable,
+            written: peer.written.append(data),
+            eof: peer.eof,
+            tls: peer.tls,
+          ),
+        ),
+        preload: w.preload,
+        preload_eof: w.preload_eof,
+      ),
+    )
+    resume(())
+  }
+  suspend fn upgrade_tls(conn, server_name, verify, resume) {
+    st <- State[MockWorld]
+    id = mock_id(conn)
+    peer = peer_of(st.get(), id)
+    if peer.tls { fail TransportError(message: "already TLS") }
+    w = st.get()
+    st.set(
+      MockWorld(
+        next_id: w.next_id,
+        peers: w.peers.insert(
+          id,
+          Peer(readable: peer.readable, written: peer.written, eof: peer.eof, tls: True),
+        ),
+        preload: w.preload,
+        preload_eof: w.preload_eof,
+      ),
+    )
+    resume(())
+  }
+  suspend fn close(conn, resume) {
+    resume(())
+  }
+}
+
+## Re-export of the usual TLS check for callers of `SystemTransport`.
+pub const DEFAULT_VERIFY: Verify = VERIFY_FULL
+
+fn inner(conn: Conn) -> ConnRepr {
+  conn.repr
+}
+
+fn mock_id(conn: Conn) -> Int {
+  inner(conn) match {
+    Mock(id) -> id
+    Tcp(_)   -> panic("MockTransport got a TCP connection")
+  }
+}
+
+fn peer_of(w: MockWorld, id: Int) -> Peer {
+  w.peers.get(id).or(Peer(readable: Bytes.empty(), written: Bytes.empty(), eof: True, tls: False))
+}
+
+fn update_peer(id: Int, f: fn(Peer) -> Peer) -> () uses { State[MockWorld] } {
+  st <- State[MockWorld]
+  w = st.get()
+  peer = peer_of(w, id)
+  st.set(
+    MockWorld(
+      next_id: w.next_id,
+      peers: w.peers.insert(id, f(peer)),
+      preload: w.preload,
+      preload_eof: w.preload_eof,
+    ),
+  )
+}

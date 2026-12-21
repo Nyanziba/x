@@ -1,0 +1,12 @@
+# Inbound events after reassembly.
+
+import Std.Bytes.{Bytes}
+
+## An event received from the peer (after reassembly of fragmented data frames).
+pub enum Event {
+  Text(String)
+  Binary(Bytes)
+  Ping(Bytes)
+  Pong(Bytes)
+  Close(code: Int, reason: String)
+} derive Eq, Show

@@ -1,0 +1,71 @@
+# Stream and event primitives on bounded Queue, Deferred, and Task.
+#
+# Backpressure is the queue capacity: `offer` waits while the queue is full. Clean termination is
+# `Queue.close` (and, when a second signal is useful, a `Deferred`). Waiting is always through
+# those concurrency primitives — never by storing `resume` (see emela-lang/emela#1078).
+#
+# ```emela
+# import Stream
+# import Std.Queue.{Queue}
+# import Std.Task.{Task}
+#
+# xs = with q = Queue(capacity: 8) {
+#   with tasks = Task.Group {
+#     tasks.start(|| {
+#       [1, 2, 3].each(|n| q.offer(n))
+#       q.close()
+#     })
+#     Stream.collect(q)
+#   }
+# }
+# ```
+
+import Std.Queue.{Queue, QueueClosed}
+
+## Takes every value until the queue is closed and empty, in order.
+pub fn collect[A](q: use Queue[A]) -> List[A] uses { Async } {
+  collect_onto(q, [])
+}
+
+fn collect_onto[A](q: use Queue[A], acc: List[A]) -> List[A] uses { Async } {
+  next = Some(q.take()) escape {
+    QueueClosed -> None
+  }
+  next match {
+    Some(x) -> collect_onto(q, [x, ..acc])
+    None    -> acc.reverse()
+  }
+}
+
+## Calls `f` for each value until the queue is closed and empty. A failure of `f` stops the loop
+## and is the failure of `foreach`. Closing is not a failure. `f` may suspend (`Async` is in its
+## `uses`).
+pub fn foreach[A, E, R](q: use Queue[A], f: fn(A) -> () fails E uses { Async, R }) -> ()
+  fails E
+  uses { Async, R } {
+  next = Some(q.take()) escape {
+    QueueClosed -> None
+  }
+  next match {
+    Some(x) -> {
+      f(x)
+      foreach(q, f)
+    }
+    None -> ()
+  }
+}
+
+## Moves values from `from` to `to` until `from` is closed and empty, then closes `to`. Fails with
+## `QueueClosed` if `to` is closed before the pipe ends.
+pub fn pipe[A](from: use Queue[A], to: use Queue[A]) -> () fails QueueClosed uses { Async } {
+  next = Some(from.take()) escape {
+    QueueClosed -> None
+  }
+  next match {
+    Some(x) -> {
+      to.offer(x)
+      pipe(from, to)
+    }
+    None -> to.close()
+  }
+}

@@ -1,0 +1,123 @@
+import Std.Bytes.{Bytes}
+import Std.Exit.{Exit, Success, Failure}
+import Std.Random.{Random}
+import Std.State.{State}
+import Frame
+import Frame.{Frame}
+
+handler FixedRandom: Random {
+  fn int() {
+    st <- State[List[Int]]
+    st.get() match {
+      [n, ..rest] -> {
+        st.set(rest)
+        n
+      }
+      [] -> 0
+    }
+  }
+  fn float() { 0.0 }
+}
+
+fn decode_ok(input: Bytes) -> (Frame, Bytes) {
+  Exit.attempt(|| Frame.decode(input)) match {
+    Success(pair) -> pair
+    Failure(_)    -> panic("decode failed: #{input.to_hex()}")
+  }
+}
+
+fn decode_err(input: Bytes) -> Bool {
+  Exit.attempt(|| Frame.decode(input)) match {
+    Success(_) -> False
+    Failure(_) -> True
+  }
+}
+
+@test
+fn small_text_roundtrip_masked() {
+  mask = [0x37, 0xfa, 0x21, 0x3d]
+  payload = Bytes.encode_utf8("Hello")
+  encoded = Frame.encode_masked(Frame.Text(fin: True, payload:), mask)
+  # RFC 6455 example in 5.7 (masked text).
+  assert encoded.to_hex() == "818537fa213d7f9f4d5158"
+  (frame, rest) = decode_ok(encoded)
+  assert rest.is_empty()
+  assert frame == Frame.Text(fin: True, payload:)
+}
+
+@test
+fn binary_length_126() {
+  payload = Bytes.from_list(List.range(0, 126).map(|_| 0x61)).or(Bytes.empty())
+  encoded = Frame.encode_unmasked(Frame.Binary(fin: True, payload:))
+  assert encoded.get(1) == Some(126)
+  assert encoded.size() == 4 + 126
+  (frame, rest) = decode_ok(encoded)
+  assert rest.is_empty()
+  assert frame == Frame.Binary(fin: True, payload:)
+}
+
+@test
+fn binary_length_65536() {
+  payload = Bytes.from_list(List.range(0, 65536).map(|_| 0x62)).or(Bytes.empty())
+  encoded = Frame.encode_unmasked(Frame.Binary(fin: True, payload:))
+  assert encoded.get(1) == Some(127)
+  assert encoded.size() == 10 + 65536
+  (frame, rest) = decode_ok(encoded)
+  assert rest.is_empty()
+  frame match {
+    Frame.Binary(fin: True, payload: p) -> assert p.size() == 65536
+    _                                   -> assert False
+  }
+}
+
+@test
+fn control_frames() {
+  ping = Frame.encode_unmasked(Frame.Ping(payload: Bytes.encode_utf8("hi")))
+  (f1, _) = decode_ok(ping)
+  assert f1 == Frame.Ping(payload: Bytes.encode_utf8("hi"))
+  pong = Frame.encode_unmasked(Frame.Pong(payload: Bytes.empty()))
+  (f2, _) = decode_ok(pong)
+  assert f2 == Frame.Pong(payload: Bytes.empty())
+  close = Frame.encode_unmasked(Frame.Close(code: 1000, reason: "bye"))
+  (f3, _) = decode_ok(close)
+  assert f3 == Frame.Close(code: 1000, reason: "bye")
+}
+
+@test
+fn fragmented_text_pieces() {
+  first = Frame.encode_unmasked(Frame.Text(fin: False, payload: Bytes.encode_utf8("Hel")))
+  cont = Frame.encode_unmasked(Frame.Continuation(fin: True, payload: Bytes.encode_utf8("lo")))
+  (f1, rest1) = decode_ok(first.append(cont))
+  assert f1 == Frame.Text(fin: False, payload: Bytes.encode_utf8("Hel"))
+  (f2, rest2) = decode_ok(rest1)
+  assert rest2.is_empty()
+  assert f2 == Frame.Continuation(fin: True, payload: Bytes.encode_utf8("lo"))
+}
+
+@test
+fn invalid_utf8_text_fails() {
+  bad = Bytes.from_list([0xff, 0xff]).or(Bytes.empty())
+  encoded = Frame.encode_unmasked(Frame.Text(fin: True, payload: Bytes.encode_utf8("x")))
+  # Craft a fin text frame with invalid UTF-8 by hand: opcode 1, len 2, bytes ff ff.
+  crafted = Bytes.from_list([0x81, 0x02, 0xff, 0xff]).or(Bytes.empty())
+  assert decode_err(crafted)
+  assert !decode_err(encoded)
+}
+
+@test
+fn encode_uses_random_mask() {
+  (encoded, _) = State.run([0x01020304], || {
+    with FixedRandom {
+      Frame.encode(Frame.Text(fin: True, payload: Bytes.encode_utf8("A")))
+    }
+  })
+  # mask key from 0x01020304; payload 'A' (0x41) xor 0x01 = 0x40
+  assert encoded.to_hex() == "81810102030440"
+}
+
+@test
+fn truncated_input_needs_more() {
+  assert Frame.try_decode(Bytes.from_list([0x81]).or(Bytes.empty())) == None
+  partial = Frame.encode_unmasked(Frame.Binary(fin: True, payload: Bytes.encode_utf8("abcdef")))
+  assert Frame.try_decode(partial.slice(0, 3)) == None
+}

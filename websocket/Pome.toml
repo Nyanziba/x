@@ -1,0 +1,11 @@
+[pome]
+name = "github.com/emela-lang/x/websocket"
+version = "0.1.0"
+emela = "0.29.0"
+license = "Apache-2.0"
+
+[dependencies]
+"github.com/emela-lang/x/hash" = "v0.1.0"
+
+[replace]
+"github.com/emela-lang/x/hash" = { path = "../hash" }

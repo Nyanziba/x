@@ -1,0 +1,127 @@
+# HTTP/1.1 Upgrade handshake for WebSocket (RFC 6455, 1.3 and 4.1).
+
+import Std.Bytes.{Bytes}
+import Std.Random.{Random}
+import Hash
+
+## The GUID of RFC 6455, 1.3.
+pub const GUID: String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+## Why the handshake failed.
+pub error HandshakeError(message: String) derive Show
+
+## What the client needs to send, and the key it must check in the response.
+pub type ClientOffer(request: Bytes, key: String) derive Eq, Show
+
+## Builds the client's HTTP Upgrade request. `host` is the Host header value (name or name:port).
+## `target` is the request-target (`/chat`). `key` is 16 random bytes, Base64-encoded.
+pub fn client_request(host: String, target: String, key: String) -> Bytes {
+  text = String.concat(
+    [
+      "GET #{target} HTTP/1.1\r\n",
+      "Host: #{host}\r\n",
+      "Upgrade: websocket\r\n",
+      "Connection: Upgrade\r\n",
+      "Sec-WebSocket-Key: #{key}\r\n",
+      "Sec-WebSocket-Version: 13\r\n",
+      "\r\n",
+    ],
+  )
+  Bytes.encode_utf8(text)
+}
+
+## A fresh Sec-WebSocket-Key: 16 random bytes as standard Base64.
+pub fn fresh_key() -> String uses { Random } {
+  r <- Random
+  bytes = List.range(0, 4).flat_map(|_| int_bytes(r.int()))
+  Bytes.from_list(bytes.take(16)) match {
+    Some(b) -> b.to_base64()
+    None    -> panic("WebSocket key bytes outside 0 to 255")
+  }
+}
+
+## Request bytes and the key that `accept_value` must match in the response.
+pub fn client_offer(host: String, target: String) -> ClientOffer uses { Random } {
+  key = fresh_key()
+  ClientOffer(request: client_request(host, target, key), key:)
+}
+
+## `base64(SHA-1(key ++ GUID))`, the value of Sec-WebSocket-Accept.
+pub fn accept_value(key: String) -> String {
+  Hash.sha1(Bytes.encode_utf8("#{key}#{GUID}")).to_base64()
+}
+
+## Checks a 101 Switching Protocols response. `headers` is the HTTP head including the status
+## line and the final `\r\n\r\n` (or without the body). Header names are matched case-insensitively.
+pub fn validate_response(headers: String, key: String) -> () fails HandshakeError {
+  lines = headers.split("\r\n")
+  status = lines.head() match {
+    Some(line) -> line
+    None       -> fail HandshakeError(message: "empty response")
+  }
+  if !status.starts_with("HTTP/1.1 101") && !status.starts_with("HTTP/1.0 101") {
+    fail HandshakeError(message: "expected 101 Switching Protocols, got #{inspect(status)}")
+  }
+  required = [
+    ("upgrade", "websocket"),
+    ("connection", "upgrade"),
+    ("sec-websocket-accept", accept_value(key)),
+  ]
+  required.each(|pair| {
+    (name, expected) = pair
+    actual = header_value(lines, name)
+    actual match {
+      None -> fail HandshakeError(message: "missing header #{name}")
+      Some(value) -> if !value.to_ascii_lowercase().contains(expected.to_ascii_lowercase()) {
+        fail HandshakeError(
+          message: "header #{name}: expected #{inspect(expected)}, got #{inspect(value)}",
+        )
+      }
+    }
+  })
+}
+
+## Splits `buffer` at the first `\r\n\r\n`. The head includes the blank line; the rest is the
+## remainder (possibly empty). `None` if the blank line is not yet present.
+pub fn split_head(buffer: Bytes) -> Option[(Bytes, Bytes)] {
+  find_blank(buffer, 0).map(|at| {
+    (buffer.slice(0, at + 4), buffer.slice(at + 4, buffer.size()))
+  })
+}
+
+fn find_blank(b: Bytes, i: Int) -> Option[Int] {
+  if i + 3 >= b.size() {
+    None
+  } else if byte(b, i) == 0x0D
+    && byte(b, i + 1) == 0x0A
+    && byte(b, i + 2) == 0x0D
+    && byte(b, i + 3) == 0x0A {
+    Some(i)
+  } else {
+    find_blank(b, i + 1)
+  }
+}
+
+fn header_value(lines: List[String], name: String) -> Option[String] {
+  lower = name.to_ascii_lowercase()
+  lines.filter_map(|line| {
+    if line.to_ascii_lowercase().starts_with("#{lower}:") {
+      Some(line.split(":").drop(1).join(":").trim())
+    } else {
+      None
+    }
+  }).head()
+}
+
+fn int_bytes(n: Int) -> List[Int] {
+  [
+    Int.bit_and(Int.shift_right_unsigned(n, 24), 0xFF),
+    Int.bit_and(Int.shift_right_unsigned(n, 16), 0xFF),
+    Int.bit_and(Int.shift_right_unsigned(n, 8), 0xFF),
+    Int.bit_and(n, 0xFF),
+  ]
+}
+
+fn byte(b: Bytes, i: Int) -> Int {
+  b.get(i).or(0)
+}
