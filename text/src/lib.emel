@@ -12,6 +12,7 @@
 # look at the boundaries of grapheme clusters.
 
 import CodePoint
+import Cursor.{Cursor}
 import Std.Bytes.{Bytes}
 
 ## `s` with every `old` replaced by `new`, from the start and without overlap. `s` itself if `old`
@@ -54,9 +55,8 @@ pub fn strip_suffix(s: String, suffix: String) -> Option[String] {
 ## The longest start of `s` whose code points all satisfy `f`, and the rest. `f` is called from
 ## the first code point and stops at the first False.
 pub fn span(s: String, f: fn(Int) -> Bool) -> (String, String) {
-  end = span_size(s.code_points(), f, 0)
-  bytes = Bytes.encode_utf8(s)
-  (cut(bytes, 0, end), cut(bytes, end, bytes.size()))
+  (found, c) = Cursor.from_string(s).take_while(f)
+  (found, c.rest())
 }
 
 ## The lines of `s`, without their ends `\n` or `\r\n`. A `\r` on its own does not end a line. An
@@ -72,7 +72,8 @@ pub fn lines(s: String) -> List[String] {
 
 ## The parts of `s` between runs of whitespace (`CodePoint.is_whitespace`). None of them is empty.
 pub fn words(s: String) -> List[String] {
-  words_from(Bytes.encode_utf8(s), s.code_points(), 0, 0, [])
+  (found, _) = Cursor.from_string(s).many(word)
+  found
 }
 
 ## `s` repeated `count` times. Empty if `count` is not positive.
@@ -93,8 +94,7 @@ pub fn pad_end(s: String, width: Int, fill: String) -> String {
 
 ## Removes leading whitespace, the same characters as `String.trim`.
 pub fn trim_start(s: String) -> String {
-  (_, rest) = span(s, CodePoint.is_whitespace)
-  rest
+  Cursor.from_string(s).skip_while(CodePoint.is_whitespace).rest()
 }
 
 ## Removes trailing whitespace, the same characters as `String.trim`.
@@ -114,49 +114,13 @@ fn padding(s: String, width: Int, fill: String) -> String {
   }
 }
 
-# The size in bytes of the longest start of `ns` whose code points all satisfy `f`, plus `size`.
-fn span_size(ns: List[Int], f: fn(Int) -> Bool, size: Int) -> Int {
-  ns match {
-    [n, ..rest] where f(n) -> span_size(rest, f, size + utf8_size(n))
-    _                      -> size
-  }
-}
-
-# `ns` is what is left to read from byte `at` of `bytes`, and the word being read starts at byte
-# `from`. `found` is the words before it, the last one first.
-fn words_from(
-  bytes: Bytes,
-  ns: List[Int],
-  from: Int,
-  at: Int,
-  found: List[String],
-) -> List[String] {
-  ns match {
-    [n, ..rest] -> {
-      next = at + utf8_size(n)
-      if CodePoint.is_whitespace(n) {
-        words_from(bytes, rest, next, next, add_word(bytes, from, at, found))
-      } else {
-        words_from(bytes, rest, from, next, found)
-      }
-    }
-    [] -> add_word(bytes, from, at, found).reverse()
-  }
-}
-
-fn add_word(bytes: Bytes, from: Int, to: Int, found: List[String]) -> List[String] {
-  if from == to { found } else { [cut(bytes, from, to), ..found] }
-}
-
-fn utf8_size(n: Int) -> Int {
-  if n < 0x80 {
-    1
-  } else if n < 0x800 {
-    2
-  } else if n < 0x10000 {
-    3
+# The next word and the Cursor after it, past any whitespace before it. `None` if no word is left.
+fn word(c: Cursor) -> Option[(String, Cursor)] {
+  start = c.skip_while(CodePoint.is_whitespace)
+  if start.is_at_end() {
+    None
   } else {
-    4
+    Some(start.take_while(|n| !CodePoint.is_whitespace(n)))
   }
 }
 

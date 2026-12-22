@@ -1,0 +1,278 @@
+import CodePoint
+import Cursor.{Cursor, Parse, SyntaxError}
+
+# What `parse_all` gives, or the message, the line and the column of its failure.
+enum Outcome[A] {
+  Read(A)
+  Failed(String, Int, Int)
+}
+  derive Eq
+
+fn outcome[A](f: fn() -> A fails SyntaxError) -> Outcome[A] {
+  Read(f()) escape {
+    SyntaxError(message:, line:, column:) -> Failed(message, line, column)
+  }
+}
+
+fn is_letter(n: Int) -> Bool {
+  CodePoint.is_ascii_letter(n)
+}
+
+type Version(major: Int, minor: Int, patch: Int)
+  derive Eq
+
+impl Version: Parse {
+  fn parse(input) {
+    (major, c) = Parse.parse(input)
+    (minor, c) = Parse.parse(c.expect("."))
+    (patch, c) = Parse.parse(c.expect("."))
+    (Version(major:, minor:, patch:), c)
+  }
+}
+
+fn version(s: String) -> Version fails SyntaxError {
+  Cursor.parse_all(s)
+}
+
+# A type built from another type that satisfies Parse.
+type Span(from: Version, to: Version)
+  derive Eq
+
+impl Span: Parse {
+  fn parse(input) {
+    (from, c) = Parse.parse(input)
+    (to, c) = Parse.parse(c.expect(" - "))
+    (Span(from:, to:), c)
+  }
+}
+
+@test
+fn a_type_is_read_through_the_types_of_its_fields() {
+  assert Cursor.parse_all("1.20.3") == Version(1, 20, 3)
+  assert Cursor.parse_all("1.0.0 - 2.0.0") == Span(Version(1, 0, 0), Version(2, 0, 0))
+}
+
+@test
+fn a_failure_is_at_the_place_where_reading_stopped() {
+  assert outcome(|| version("1.x.3")) == Failed("expected an integer", 1, 3)
+  assert outcome(|| version("1-2")) == Failed("expected \".\"", 1, 2)
+  assert outcome(|| version("1.2.3 ")) == Failed("expected the end of input", 1, 6)
+  assert outcome(|| version("")) == Failed("expected an integer", 1, 1)
+}
+
+@test
+fn lines_and_columns_count_code_points() {
+  at = |s| {
+    e = Cursor.from_string(s).skip_while(|n| n != 0x21).syntax_error("")
+    (e.line, e.column)
+  }
+  assert at("!") == (1, 1)
+  assert at("ab\n!") == (2, 1)
+  assert at("ab\r\nc!") == (2, 2)
+  assert at("あé👍!") == (1, 4)
+  assert at("\n\n") == (3, 1)
+}
+
+@test
+fn peek_and_next_read_code_points() {
+  c = Cursor.from_string("aéあ👍\u{10FFFF}")
+  (ns, end) = c.many(Cursor.next)
+  assert ns == "aéあ👍\u{10FFFF}".code_points()
+  assert end.is_at_end()
+  assert end.peek() == None
+  assert end.next().is_none()
+  assert c.peek() == Some(0x61)
+}
+
+@test
+fn every_size_of_utf8_is_read_at_its_limits() {
+  s = "\u{0}\u{7F}\u{80}\u{7FF}\u{800}\u{D7FF}\u{E000}\u{FFFF}\u{10000}\u{10FFFF}"
+  (ns, _) = Cursor.from_string(s).many(Cursor.next)
+  assert ns == s.code_points()
+}
+
+@test
+fn eat_moves_only_past_the_literal() {
+  c = Cursor.from_string("東京都")
+  assert Option.map(c.eat("東京"), Cursor.rest) == Some("都")
+  assert Option.map(c.eat("東京都"), Cursor.rest) == Some("")
+  assert Option.map(c.eat(""), Cursor.rest) == Some("東京都")
+  assert c.eat("京").is_none()
+  assert c.eat("東京都庁").is_none()
+}
+
+@test
+fn an_old_cursor_stays_where_it_was() {
+  start = Cursor.from_string("key = 1")
+  (name, after) = start.take_while(is_letter)
+  assert name == "key"
+  assert after.rest() == " = 1"
+  assert start.rest() == "key = 1"
+  assert start.text_until(after) == "key"
+  assert after.text_until(start) == ""
+}
+
+@test
+fn take_while_can_take_nothing_or_everything() {
+  (none, c) = Cursor.from_string("1a").take_while(is_letter)
+  assert (none, c.rest()) == ("", "1a")
+  (all, c) = Cursor.from_string("ab").take_while(is_letter)
+  assert (all, c.rest()) == ("ab", "")
+}
+
+@test
+fn int_reads_a_prefix() {
+  read = |s| outcome(|| {
+    (n, c) = Parse.parse(Cursor.from_string(s))
+    (n + 0, c.rest())
+  })
+  assert read("12ab") == Read((12, "ab"))
+  assert read("-7") == Read((-7, ""))
+  assert read("+7") == Read((7, ""))
+  assert read("007") == Read((7, ""))
+  assert read("-2147483648") == Read((-2147483647 - 1, ""))
+  assert read("2147483648") == Failed("the integer is out of range", 1, 1)
+  assert read("-") == Failed("expected an integer", 1, 1)
+  assert read("１") == Failed("expected an integer", 1, 1)
+}
+
+@test
+fn float_leaves_a_dot_or_an_e_without_digits() {
+  read = |s| outcome(|| {
+    (x, c) = Parse.parse(Cursor.from_string(s))
+    (x + 0.0, c.rest())
+  })
+  assert read("1.5") == Read((1.5, ""))
+  assert read("-2") == Read((-2.0, ""))
+  assert read("2.5e-3,") == Read((0.0025, ","))
+  assert read("1E2") == Read((100.0, ""))
+  assert read("1.") == Read((1.0, "."))
+  assert read("1.e5") == Read((1.0, ".e5"))
+  assert read("1e") == Read((1.0, "e"))
+  assert read("1e+") == Read((1.0, "e+"))
+  assert read(".5") == Failed("expected a number", 1, 1)
+  assert read("NaN") == Failed("expected a number", 1, 1)
+}
+
+@test
+fn bool_reads_the_names_of_its_variants() {
+  assert Cursor.parse_all("True") == True
+  assert Cursor.parse_all("False") == False
+  assert outcome(|| Cursor.parse_all("true") == True) == Failed("expected True or False", 1, 1)
+}
+
+fn ints(s: String) -> List[Int] fails SyntaxError {
+  (ns, c) = Cursor.from_string(s).separated(",", Parse.parse)
+  c.expect_end()
+  ns
+}
+
+@test
+fn separated_needs_a_value_after_each_separator() {
+  assert outcome(|| ints("1")) == Read([1])
+  assert outcome(|| ints("1,2,3")) == Read([1, 2, 3])
+  assert outcome(|| ints("1,2,")) == Failed("expected an integer", 1, 5)
+  assert outcome(|| ints("")) == Failed("expected an integer", 1, 1)
+}
+
+# `;` and an Int. `None` if there is no `;`.
+fn item(c: Cursor) -> Option[(Int, Cursor)] fails SyntaxError {
+  c.eat(";") match {
+    Some(after) -> Some(Parse.parse(after))
+    None        -> None
+  }
+}
+
+@test
+fn many_ends_at_none_and_passes_a_failure_on() {
+  read = |s| outcome(|| {
+    (ns, c) = Cursor.from_string(s).many(item)
+    (ns, c.rest())
+  })
+  assert read(";1;2.") == Read(([1, 2], "."))
+  assert read("") == Read(([], ""))
+  assert read(";1;x") == Failed("expected an integer", 1, 4)
+}
+
+# A calculator: `*` and `/` before `+` and `-`, from the left, with parentheses and spaces.
+fn sum(c: Cursor) -> (Float, Cursor) fails SyntaxError {
+  (first, c) = product(c)
+  sum_from(first, c)
+}
+
+fn sum_from(left: Float, c: Cursor) -> (Float, Cursor) fails SyntaxError {
+  (c.eat("+"), c.eat("-")) match {
+    (Some(after), _) -> {
+      (right, c) = product(after)
+      sum_from(left + right, c)
+    }
+    (_, Some(after)) -> {
+      (right, c) = product(after)
+      sum_from(left - right, c)
+    }
+    _ -> (left, c)
+  }
+}
+
+fn product(c: Cursor) -> (Float, Cursor) fails SyntaxError {
+  (first, c) = factor(c)
+  product_from(first, c)
+}
+
+fn product_from(left: Float, c: Cursor) -> (Float, Cursor) fails SyntaxError {
+  (c.eat("*"), c.eat("/")) match {
+    (Some(after), _) -> {
+      (right, c) = factor(after)
+      product_from(left * right, c)
+    }
+    (_, Some(after)) -> {
+      (right, c) = factor(after)
+      product_from(left / right, c)
+    }
+    _ -> (left, c)
+  }
+}
+
+fn factor(c: Cursor) -> (Float, Cursor) fails SyntaxError {
+  c = spaces(c)
+  (value, c) = c.eat("(") match {
+    Some(inside) -> {
+      (value, c) = sum(inside)
+      (value, c.expect(")"))
+    }
+    None -> Parse.parse(c)
+  }
+  (value, spaces(c))
+}
+
+fn spaces(c: Cursor) -> Cursor {
+  c.skip_while(CodePoint.is_whitespace)
+}
+
+fn calculate(s: String) -> Float fails SyntaxError {
+  (value, c) = sum(Cursor.from_string(s))
+  c.expect_end()
+  value
+}
+
+@test
+fn a_calculator_follows_precedence() {
+  assert outcome(|| calculate("1 + 2 * 3")) == Read(7.0)
+  assert outcome(|| calculate("(1 + 2) * 3")) == Read(9.0)
+  assert outcome(|| calculate("8 / 2 / 2 - 1")) == Read(1.0)
+  assert outcome(|| calculate("(1 + 2")) == Failed("expected \")\"", 1, 7)
+  assert outcome(|| calculate("1 +\n* 2")) == Failed("expected a number", 2, 1)
+  assert outcome(|| calculate("1 2")) == Failed("expected the end of input", 1, 3)
+}
+
+@test
+fn long_input_does_not_use_up_the_stack() {
+  (ns, c) = Cursor.from_string(List.range(0, 100000).map(|_| "1").join(",")).separated(
+    ",",
+    Parse.parse,
+  )
+  assert ns.fold(0, |sum, n| sum + n) == 100000
+  assert c.is_at_end()
+  (ns, _) = Cursor.from_string(List.range(0, 100000).map(|_| ";1").join("")).many(item)
+  assert ns.length() == 100000
+}
