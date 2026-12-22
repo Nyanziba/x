@@ -1,0 +1,30 @@
+import CodePoint
+
+# The code points from 0 to 0x3100 that satisfy `f`. White_Space has none above U+3000.
+fn matching(f: fn(Int) -> Bool) -> List[Int] {
+  List.range(0, 0x3100).filter(f)
+}
+
+@test
+fn ascii_tests_accept_only_their_ranges() {
+  assert matching(CodePoint.is_ascii_digit) == "0123456789".code_points()
+  assert matching(CodePoint.is_ascii_hex_digit) == "0123456789ABCDEFabcdef".code_points()
+  assert matching(CodePoint.is_ascii_uppercase) == "ABCDEFGHIJKLMNOPQRSTUVWXYZ".code_points()
+  assert matching(CodePoint.is_ascii_lowercase) == "abcdefghijklmnopqrstuvwxyz".code_points()
+  assert matching(CodePoint.is_ascii_letter)
+    == "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".code_points()
+}
+
+@test
+fn full_width_characters_are_not_ascii() {
+  assert !"１Ａａ".code_points().any(CodePoint.is_ascii_hex_digit)
+}
+
+@test
+fn whitespace_is_the_characters_that_trim_removes() {
+  trimmed = |n| Option.and_then(String.from_code_point(n), |c| Some(c.trim() == "")) == Some(True)
+  assert matching(CodePoint.is_whitespace) == matching(trimmed)
+  assert matching(CodePoint.is_whitespace).length() == 25
+  assert !CodePoint.is_whitespace(0xFEFF)
+  assert !CodePoint.is_whitespace(0x200B)
+}
