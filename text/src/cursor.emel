@@ -1,0 +1,309 @@
+# Reading a string from the start, piece by piece, for small parsers.
+#
+# ```emela
+# import Text.CodePoint
+# import Text.Cursor.{Cursor, Parse, SyntaxError}
+#
+# type Version(major: Int, minor: Int)
+#
+# impl Version: Parse {
+#   fn parse(input) {
+#     (major, c) = Parse.parse(input)
+#     c = c.expect(".")
+#     (minor, c) = Parse.parse(c)
+#     (Version(major:, minor:), c)
+#   }
+# }
+#
+# version: Version = Cursor.parse_all("1.20") # Version(major: 1, minor: 20)
+# ```
+#
+# A Cursor is a value: reading returns a new one and leaves the old one where it was. To try
+# something else from the same place, use the old Cursor again.
+#
+# "Not here" and "malformed" are told apart by the type. A function that returns an Option, such as
+# `eat`, leaves the choice of what to try next to the caller. A function that fails with SyntaxError,
+# such as `expect`, stops the whole parse.
+
+import CodePoint
+import Std.Bytes.{Bytes}
+
+## A string and a place in it. Making one copies the string once, and moving it copies nothing.
+pub opaque type Cursor(bytes: Bytes, at: Int)
+
+## The text is not in the form that the parser reads. `line` and `column` count from 1, and `column`
+## counts code points. A line ends at `\n`.
+pub error SyntaxError(message: String, line: Int, column: Int)
+  derive Show
+
+## A type that can be read from the text at a Cursor. The type of the result selects the impl.
+pub trait Parse {
+  ## The value at `input`, and the Cursor after it. What comes next is left to the caller: Int reads
+  ## 12 from `12ab`.
+  fn parse(input: Cursor) -> (Self, Cursor) fails SyntaxError
+}
+
+## The Cursor at the start of `s`.
+pub fn from_string(s: String) -> Cursor {
+  Cursor(bytes: Bytes.encode_utf8(s), at: 0)
+}
+
+## The value that the whole of `s` is. Fails if anything is left after it, including whitespace.
+pub fn parse_all[A: Parse](s: String) -> A fails SyntaxError {
+  (value, c) = Parse.parse(from_string(s))
+  c.expect_end()
+  value
+}
+
+## Whether nothing is left to read.
+pub fn is_at_end(c: Cursor) -> Bool {
+  c.at >= c.bytes.size()
+}
+
+## The next code point. `None` at the end.
+pub fn peek(c: Cursor) -> Option[Int] {
+  if is_at_end(c) { None } else { Some(code_point(c.bytes, c.at)) }
+}
+
+## The next code point, and the Cursor after it. `None` at the end.
+pub fn next(c: Cursor) -> Option[(Int, Cursor)] {
+  if is_at_end(c) {
+    None
+  } else {
+    n = code_point(c.bytes, c.at)
+    Some((n, Cursor(at: c.at + utf8_size(n), ..c)))
+  }
+}
+
+## The Cursor after `literal`. `None` if the text at `c` does not start with it.
+pub fn eat(c: Cursor, literal: String) -> Option[Cursor] {
+  expected = Bytes.encode_utf8(literal)
+  end = c.at + expected.size()
+  if c.bytes.slice(c.at, end) == expected { Some(Cursor(at: end, ..c)) } else { None }
+}
+
+## The Cursor after `literal`. Fails if the text at `c` does not start with it.
+pub fn expect(c: Cursor, literal: String) -> Cursor fails SyntaxError {
+  c.eat(literal) match {
+    Some(after) -> after
+    None        -> fail c.syntax_error("expected #{inspect(literal)}")
+  }
+}
+
+## Fails if anything is left to read.
+pub fn expect_end(c: Cursor) -> () fails SyntaxError {
+  if !is_at_end(c) {
+    fail c.syntax_error("expected the end of input")
+  }
+}
+
+## The Cursor at the first code point that does not satisfy `f`, or at the end.
+pub fn skip_while(c: Cursor, f: fn(Int) -> Bool) -> Cursor {
+  Cursor(at: end_of_run(c.bytes, c.at, c.bytes.size(), f), ..c)
+}
+
+## The text that `skip_while` passes over, and the Cursor after it. The text can be empty.
+pub fn take_while(c: Cursor, f: fn(Int) -> Bool) -> (String, Cursor) {
+  after = c.skip_while(f)
+  (c.text_until(after), after)
+}
+
+## The text from `c` up to `end`, a Cursor made by reading on from `c`. Empty if `end` is before `c`.
+pub fn text_until(c: Cursor, end: Cursor) -> String {
+  c.bytes.slice(c.at, end.at).decode_utf8() match {
+    Some(s) -> s
+    None    -> panic("Cursor.text_until was given a Cursor of another string")
+  }
+}
+
+## The text that is left to read.
+pub fn rest(c: Cursor) -> String {
+  c.text_until(Cursor(at: c.bytes.size(), ..c))
+}
+
+## The values that `item` reads, one after another, until it returns `None`. A failure of `item` is
+## not the end of the list: it fails the whole. A defect if `item` returns a Cursor that has not
+## moved, since it would be called forever.
+pub fn many[A](c: Cursor, item: fn(Cursor) -> Option[(A, Cursor)]) -> (List[A], Cursor) {
+  many_from(c, item, [])
+}
+
+## One or more values that `item` reads, with `separator` between them. A separator must be followed
+## by another value. For a list that can be empty, look for its end first (`c.eat("]")`).
+pub fn separated[A](
+  c: Cursor,
+  separator: String,
+  item: fn(Cursor) -> (A, Cursor),
+) -> (List[A], Cursor) {
+  separated_from(c, separator, item, [])
+}
+
+## The error to fail with when the text at `c` is wrong: `fail c.syntax_error("expected a name")`.
+## Finding the line reads the string from the start, so to try something else, return an Option
+## rather than catch this.
+pub fn syntax_error(c: Cursor, message: String) -> SyntaxError {
+  (line, column) = position(c.bytes, 0, c.at, 1, 1)
+  SyntaxError(message:, line:, column:)
+}
+
+## Decimal digits, with an optional `-` or `+` before them, as `Int.parse` reads. Fails if the value
+## is outside the range of Int.
+impl Int: Parse {
+  fn parse(input) {
+    after = digits(sign(input)) match {
+      Some(after) -> after
+      None        -> fail input.syntax_error("expected an integer")
+    }
+    n = Int.parse(input.text_until(after)) escape {
+      ParseError(_) -> fail input.syntax_error("the integer is out of range")
+    }
+    (n, after)
+  }
+}
+
+## Digits with an optional sign, fraction and exponent: `1`, `-1.5`, `2e-3`. A `.` or an `e` that no
+## digit follows is not part of the number. Does not read `NaN` and `Infinity`.
+impl Float: Parse {
+  fn parse(input) {
+    after = digits(sign(input)) match {
+      Some(whole) -> exponent(fraction(whole))
+      None        -> fail input.syntax_error("expected a number")
+    }
+    x = Float.parse(input.text_until(after)) escape {
+      ParseError(_) -> fail input.syntax_error("expected a number")
+    }
+    (x, after)
+  }
+}
+
+## `True` or `False`, as `Bool.parse` reads.
+impl Bool: Parse {
+  fn parse(input) {
+    (input.eat("True"), input.eat("False")) match {
+      (Some(after), _) -> (True, after)
+      (_, Some(after)) -> (False, after)
+      _                -> fail input.syntax_error("expected True or False")
+    }
+  }
+}
+
+fn sign(c: Cursor) -> Cursor {
+  c.eat("-") match {
+    Some(after) -> after
+    None        -> Option.or(c.eat("+"), c)
+  }
+}
+
+# The Cursor after one or more digits.
+fn digits(c: Cursor) -> Option[Cursor] {
+  after = c.skip_while(CodePoint.is_ascii_digit)
+  if after.at == c.at { None } else { Some(after) }
+}
+
+fn fraction(c: Cursor) -> Cursor {
+  c.eat(".") |> Option.and_then(digits) |> Option.or(c)
+}
+
+fn exponent(c: Cursor) -> Cursor {
+  mark = c.eat("e") match {
+    Some(after) -> Some(after)
+    None        -> c.eat("E")
+  }
+  mark |> Option.and_then(|after| digits(sign(after))) |> Option.or(c)
+}
+
+# `found` is the values before `c`, the last one first.
+fn many_from[A](
+  c: Cursor,
+  item: fn(Cursor) -> Option[(A, Cursor)],
+  found: List[A],
+) -> (List[A], Cursor) {
+  item(c) match {
+    None -> (found.reverse(), c)
+    Some((value, after)) -> {
+      if after.at == c.at {
+        panic("Cursor.many: the item was read without moving the Cursor")
+      }
+      many_from(after, item, [value, ..found])
+    }
+  }
+}
+
+fn separated_from[A](
+  c: Cursor,
+  separator: String,
+  item: fn(Cursor) -> (A, Cursor),
+  found: List[A],
+) -> (List[A], Cursor) {
+  (value, after) = item(c)
+  after.eat(separator) match {
+    Some(next) -> separated_from(next, separator, item, [value, ..found])
+    None       -> ([value, ..found].reverse(), after)
+  }
+}
+
+# The first place from `at` on where the code point does not satisfy `f`, or `size`.
+fn end_of_run(bytes: Bytes, at: Int, size: Int, f: fn(Int) -> Bool) -> Int {
+  if at >= size {
+    size
+  } else {
+    n = code_point(bytes, at)
+    if f(n) { end_of_run(bytes, at + utf8_size(n), size, f) } else { at }
+  }
+}
+
+# The line and the column of byte `end`, given those of byte `at`. A code point is counted at its
+# first byte, and the bytes 0x80 to 0xBF continue one.
+fn position(bytes: Bytes, at: Int, end: Int, line: Int, column: Int) -> (Int, Int) {
+  if at >= end {
+    (line, column)
+  } else {
+    b = byte(bytes, at)
+    if b == 0x0A {
+      position(bytes, at + 1, end, line + 1, 1)
+    } else if b >= 0x80 && b < 0xC0 {
+      position(bytes, at + 1, end, line, column)
+    } else {
+      position(bytes, at + 1, end, line, column + 1)
+    }
+  }
+}
+
+# The code point whose UTF-8 bytes start at `at`. The bytes come from a String, so they are valid.
+fn code_point(bytes: Bytes, at: Int) -> Int {
+  b = byte(bytes, at)
+  if b < 0x80 {
+    b
+  } else if b < 0xE0 {
+    (b - 0xC0) * 0x40 + low_bits(bytes, at + 1)
+  } else if b < 0xF0 {
+    ((b - 0xE0) * 0x40 + low_bits(bytes, at + 1)) * 0x40 + low_bits(bytes, at + 2)
+  } else {
+    high = ((b - 0xF0) * 0x40 + low_bits(bytes, at + 1)) * 0x40 + low_bits(bytes, at + 2)
+    high * 0x40 + low_bits(bytes, at + 3)
+  }
+}
+
+# The six bits that a continuation byte adds to a code point.
+fn low_bits(bytes: Bytes, at: Int) -> Int {
+  byte(bytes, at) - 0x80
+}
+
+fn byte(bytes: Bytes, at: Int) -> Int {
+  bytes.get(at) match {
+    Some(b) -> b
+    None    -> panic("Cursor read outside its string")
+  }
+}
+
+fn utf8_size(n: Int) -> Int {
+  if n < 0x80 {
+    1
+  } else if n < 0x800 {
+    2
+  } else if n < 0x10000 {
+    3
+  } else {
+    4
+  }
+}
