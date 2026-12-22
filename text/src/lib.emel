@@ -1,0 +1,169 @@
+# Functions on String that core does not have. As in core, none of them takes a position as a
+# number: a string is cut where a separator, a prefix or a test on its code points says.
+#
+# ```emela
+# import Text
+#
+# Text.split_once("key=a=b", "=") # Some(("key", "a=b"))
+# Text.pad_start("7", 3, "0")     # "007"
+# ```
+#
+# Matching is by code point sequence, as in `String.contains` and `String.split`, and does not
+# look at the boundaries of grapheme clusters.
+
+import CodePoint
+import Std.Bytes.{Bytes}
+
+## `s` with every `old` replaced by `new`, from the start and without overlap. `s` itself if `old`
+## is empty.
+pub fn replace(s: String, old: String, new: String) -> String {
+  if old == "" { s } else { s.split(old).join(new) }
+}
+
+## The parts of `s` before and after the first `sep`. `None` if `s` does not contain `sep`. An
+## empty `sep` is found at the start: `Some(("", s))`.
+pub fn split_once(s: String, sep: String) -> Option[(String, String)] {
+  if sep == "" {
+    Some(("", s))
+  } else {
+    s.split(sep) match {
+      [before, second, ..rest] -> Some((before, [second, ..rest].join(sep)))
+      _                        -> None
+    }
+  }
+}
+
+## The rest of `s` after `prefix`. `None` if `s` does not start with `prefix`.
+pub fn strip_prefix(s: String, prefix: String) -> Option[String] {
+  if s.starts_with(prefix) {
+    Some(cut(Bytes.encode_utf8(s), prefix.byte_size(), s.byte_size()))
+  } else {
+    None
+  }
+}
+
+## The part of `s` before `suffix`. `None` if `s` does not end with `suffix`.
+pub fn strip_suffix(s: String, suffix: String) -> Option[String] {
+  if s.ends_with(suffix) {
+    Some(cut(Bytes.encode_utf8(s), 0, s.byte_size() - suffix.byte_size()))
+  } else {
+    None
+  }
+}
+
+## The longest start of `s` whose code points all satisfy `f`, and the rest. `f` is called from
+## the first code point and stops at the first False.
+pub fn span(s: String, f: fn(Int) -> Bool) -> (String, String) {
+  end = span_size(s.code_points(), f, 0)
+  bytes = Bytes.encode_utf8(s)
+  (cut(bytes, 0, end), cut(bytes, end, bytes.size()))
+}
+
+## The lines of `s`, without their ends `\n` or `\r\n`. A `\r` on its own does not end a line. An
+## end at the end of `s` does not start another line: `"a\n"` is `["a"]`, and `""` is `[]`.
+pub fn lines(s: String) -> List[String] {
+  if s == "" {
+    []
+  } else {
+    unified = replace(s, "\r\n", "\n")
+    Option.or(strip_suffix(unified, "\n"), unified).split("\n")
+  }
+}
+
+## The parts of `s` between runs of whitespace (`CodePoint.is_whitespace`). None of them is empty.
+pub fn words(s: String) -> List[String] {
+  words_from(Bytes.encode_utf8(s), s.code_points(), 0, 0, [])
+}
+
+## `s` repeated `count` times. Empty if `count` is not positive.
+pub fn repeat(s: String, count: Int) -> String {
+  List.range(0, count).map(|_| s).join("")
+}
+
+## `s` with `fill` repeated before it, up to `width` characters as `String.length` counts them.
+## `s` itself if it is long enough or `fill` is empty. The last `fill` is cut if it does not fit.
+pub fn pad_start(s: String, width: Int, fill: String) -> String {
+  "#{padding(s, width, fill)}#{s}"
+}
+
+## The same as `pad_start`, with the fill after `s`.
+pub fn pad_end(s: String, width: Int, fill: String) -> String {
+  "#{s}#{padding(s, width, fill)}"
+}
+
+## Removes leading whitespace, the same characters as `String.trim`.
+pub fn trim_start(s: String) -> String {
+  (_, rest) = span(s, CodePoint.is_whitespace)
+  rest
+}
+
+## Removes trailing whitespace, the same characters as `String.trim`.
+pub fn trim_end(s: String) -> String {
+  # The mark in front stops `trim` from removing anything at the start.
+  marked = "|#{s}".trim()
+  cut(Bytes.encode_utf8(marked), 1, marked.byte_size())
+}
+
+# The fill of `pad_start` and `pad_end`: as many characters as `s` lacks.
+fn padding(s: String, width: Int, fill: String) -> String {
+  missing = width - s.length()
+  if missing <= 0 || fill == "" {
+    ""
+  } else {
+    repeat(fill, missing / fill.length() + 1).chars().take(missing).join("")
+  }
+}
+
+# The size in bytes of the longest start of `ns` whose code points all satisfy `f`, plus `size`.
+fn span_size(ns: List[Int], f: fn(Int) -> Bool, size: Int) -> Int {
+  ns match {
+    [n, ..rest] where f(n) -> span_size(rest, f, size + utf8_size(n))
+    _                      -> size
+  }
+}
+
+# `ns` is what is left to read from byte `at` of `bytes`, and the word being read starts at byte
+# `from`. `found` is the words before it, the last one first.
+fn words_from(
+  bytes: Bytes,
+  ns: List[Int],
+  from: Int,
+  at: Int,
+  found: List[String],
+) -> List[String] {
+  ns match {
+    [n, ..rest] -> {
+      next = at + utf8_size(n)
+      if CodePoint.is_whitespace(n) {
+        words_from(bytes, rest, next, next, add_word(bytes, from, at, found))
+      } else {
+        words_from(bytes, rest, from, next, found)
+      }
+    }
+    [] -> add_word(bytes, from, at, found).reverse()
+  }
+}
+
+fn add_word(bytes: Bytes, from: Int, to: Int, found: List[String]) -> List[String] {
+  if from == to { found } else { [cut(bytes, from, to), ..found] }
+}
+
+fn utf8_size(n: Int) -> Int {
+  if n < 0x80 {
+    1
+  } else if n < 0x800 {
+    2
+  } else if n < 0x10000 {
+    3
+  } else {
+    4
+  }
+}
+
+# The string in the bytes from `from` to `to`, both of which are boundaries of code points.
+fn cut(bytes: Bytes, from: Int, to: Int) -> String {
+  bytes.slice(from, to).decode_utf8() match {
+    Some(s) -> s
+    None    -> panic("Text cut a string inside a code point")
+  }
+}
