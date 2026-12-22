@@ -1,0 +1,33 @@
+import Lib
+import Lib.{PI}
+import Numeric.{Num, Real}
+
+fn sum_of_squares[T: Num](x: T, y: T) -> T {
+  x.mul(x).add(y.mul(y))
+}
+
+fn norm[T: Real](x: T, y: T) -> T {
+  Real.sqrt(sum_of_squares(x, y))
+}
+
+@test
+fn a_function_over_num_takes_every_number() {
+  assert sum_of_squares(3, 4) == 25
+  a: Int64 = 3
+  b: Int64 = 25
+  assert sum_of_squares(a, 4) == b
+  assert sum_of_squares(1.5, 2.0) == 6.25
+}
+
+@test
+fn a_function_over_real_takes_a_float() {
+  assert norm(3.0, 4.0) == 5.0
+}
+
+@test
+fn real_gives_the_functions_of_lib() {
+  assert Real.sin(0.7) == Lib.sin(0.7)
+  assert Real.atan2(1.0, -2.0) == Lib.atan2(1.0, -2.0)
+  pi: Float = Real.pi()
+  assert pi == PI
+}
