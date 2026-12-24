@@ -602,8 +602,8 @@ pub fn acos(x: Float) -> Float {
   }
 }
 
-## The angle of the point `(x, y)`, in radians, greater than `-PI` and at most `PI`. The sign of
-## a zero `y` chooses between `PI` and `-PI` on the negative x axis.
+## The angle of the point `(x, y)`, in radians, from `-PI` to `PI`. The sign of a zero `y` chooses
+## between `PI` and `-PI` on the negative x axis.
 pub fn atan2(y: Float, x: Float) -> Float {
   if Float.is_nan(x) || Float.is_nan(y) {
     0.0 / 0.0
