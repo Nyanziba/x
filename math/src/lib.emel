@@ -20,12 +20,23 @@
 # that fuses them changes the results.
 #
 # The polynomials, the constants and the reductions of `sin`, `cos`, `tan`, `asin`, `acos`, `atan`
-# and `atan2` are derived from FreeBSD msun, which carries this notice:
+# and `atan2` are derived from FreeBSD msun. Its files carry this notice, in which `s_sin.c`,
+# `s_cos.c`, `s_tan.c` and `s_atan.c` say SunPro in place of SunSoft:
 #
 # ====================================================
 # Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 #
 # Developed at SunSoft, a Sun Microsystems, Inc. business.
+# Permission to use, copy, modify, and distribute this
+# software is freely granted, provided that this notice
+# is preserved.
+# ====================================================
+#
+# The polynomial of `tan` and its use are from `k_tan.c`, which carries this one:
+#
+# ====================================================
+# Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
+#
 # Permission to use, copy, modify, and distribute this
 # software is freely granted, provided that this notice
 # is preserved.
@@ -201,9 +212,10 @@ fn finish(function: Int, n: Int, x: Float, y: Float) -> Float {
   }
 }
 
-# For `x` below 2^20 * PI/2: subtracts the nearest multiple of PI/2, held in parts of 33 bits
-# whose products with that multiple are exact. The first two parts leave 85 bits. When the
-# difference is small, its leading bits have cancelled, and more parts are used (118 and 151 bits).
+# For `x` below 2^20 * PI/2: subtracts the nearest multiple of PI/2. PI/2 is held in parts of 33
+# bits, whose products with the number of quarter turns are exact, and a tail of 53 bits. One part and
+# its tail give 85 bits. When the difference is small, its leading bits have cancelled, and more parts
+# are used (118 and 151 bits).
 fn reduce_medium(x: Float, function: Int) -> Float {
   # Adding and subtracting 1.5 * 2^52 rounds to an integer.
   turns = x * 0.6366197723675814 + 6755399441055744.0 - 6755399441055744.0
@@ -247,9 +259,9 @@ fn leading_digit(x: Float, e: Int, function: Int) -> Float {
 }
 
 # The digits of `x * 2/π` that decide the angle: the units, and 7 digits of the fraction. The
-# digits above the units are multiples of 4 quarter turns and are left out. A finite Float other
-# than 0 is never nearer than about 2^-61 to a multiple of PI/2, so 7 digits (168 bits) leave more
-# than 100 bits of the fraction.
+# digits above the units are multiples of 4 quarter turns and are left out. A finite Float above
+# PI/4 is never nearer than about 2^-61 to a multiple of PI/2. The last of the 7 digits lacks the
+# carry from those below it, up to 26 of the 168 bits, so about 80 bits of the difference are right.
 fn reduce_large(x0: Float, x1: Float, x2: Float, x3: Float, e: Int, function: Int) -> Float {
   q7 = product_digit(x0, x1, x2, x3, e + 6)
   c7 = carry(q7)

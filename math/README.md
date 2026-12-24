@@ -46,7 +46,7 @@ fn norm[T: Real](x: T, y: T) -> T {
 
 ホストの `sin` は，JS のエンジンや C のライブラリごとに最後の桁が違う．Emela の四則だけで書くと，js，native，wasm で同じビットになる．`sqrt` も，コンパイラに組み込みがまだないので Emela で書いた．
 
-- 乱数と，式の切り替わる所や π/2 の倍数の近くの引数 72 万組で，mpmath の値との差の最大は，1 引数の三角関数が 0.85 ulp，`atan2` が 1.29 ulp．うち 18 万組の出力が，Apple Silicon の macOS の 3 つのターゲットと，x86-64 の Linux の js，native で一致した．Windows は確かめていない
+- 乱数と，式の切り替わる所や π/2 の倍数の近くの引数 160 万組で，mpmath の値との差の最大は，1 引数の三角関数が 0.90 ulp，`atan2` が 1.31 ulp．うち 18 万組の出力が，Apple Silicon の macOS の 3 つのターゲットと，x86-64 の Linux の js，native で一致した．Windows は確かめていない
 - `sqrt`，`sin`，`atan2` は，native で 1 回およそ 15 から 30 ナノ秒，js と wasm で 15 から 60 ナノ秒（Apple Silicon，500 万回の繰り返しを 3 回測定）
 - C コンパイラに，積と和を 1 回の丸めにまとめる指定（`-std=gnu11 -mfma` など）を渡すと，この誤差の上限は成り立たない
 
