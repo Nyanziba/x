@@ -1,0 +1,11 @@
+# Outbound application messages.
+
+import Std.Bytes.{Bytes}
+
+## An application message to send.
+pub enum Message {
+  Text(String)
+  Binary(Bytes)
+  Ping(Bytes)
+  Pong(Bytes)
+} derive Eq, Show

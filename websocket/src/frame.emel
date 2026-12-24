@@ -1,0 +1,281 @@
+# RFC 6455 frames: encode and decode as pure functions over Bytes.
+#
+# Client frames are always masked. Decode accepts both masked and unmasked payloads. Text
+# payloads are checked with `Bytes.decode_utf8`. Payload lengths that do not fit in a Bytes
+# (above 2^31 - 1) are rejected.
+
+import Std.Bytes.{Bytes}
+import Std.Random.{Random}
+
+## A decoded WebSocket frame.
+pub enum Frame {
+  Continuation(fin: Bool, payload: Bytes)
+  Text(fin: Bool, payload: Bytes)
+  Binary(fin: Bool, payload: Bytes)
+  Close(code: Int, reason: String)
+  Ping(payload: Bytes)
+  Pong(payload: Bytes)
+} derive Eq, Show
+
+## Why decode stopped.
+pub error FrameError(message: String) derive Show
+
+## Opcode values (RFC 6455, 5.2).
+pub const OP_CONTINUATION: Int = 0
+pub const OP_TEXT: Int = 1
+pub const OP_BINARY: Int = 2
+pub const OP_CLOSE: Int = 8
+pub const OP_PING: Int = 9
+pub const OP_PONG: Int = 10
+
+## Encodes `frame` as a client-to-server frame (MASK = 1) with a fresh masking key from Random.
+pub fn encode(frame: Frame) -> Bytes uses { Random } {
+  encode_masked(frame, mask_key())
+}
+
+## Encodes `frame` with the given 4-byte masking key. For tests that need a fixed mask.
+pub fn encode_masked(frame: Frame, mask: List[Int]) -> Bytes {
+  if mask.length() != 4 {
+    panic("WebSocket masking key must be 4 bytes, got #{mask.length()}")
+  }
+  (fin, opcode, payload) = parts(frame)
+  header = header_bytes(fin, opcode, True, payload.size())
+  key = bytes_of(mask)
+  header.append(key).append(apply_mask(payload, mask))
+}
+
+## Encodes `frame` without masking (server-to-client). Used by tests that pretend to be the peer.
+pub fn encode_unmasked(frame: Frame) -> Bytes {
+  (fin, opcode, payload) = parts(frame)
+  header_bytes(fin, opcode, False, payload.size()).append(payload)
+}
+
+## Decodes one frame from the front of `input`. Returns the frame and the unread suffix.
+## Fails with a message starting with `truncated` when more bytes are needed.
+pub fn decode(input: Bytes) -> (Frame, Bytes) fails FrameError {
+  try_decode(input) match {
+    Some(pair) -> pair
+    None       -> fail FrameError(message: "truncated frame")
+  }
+}
+
+## `None` if `input` does not yet hold a whole frame. Protocol errors still fail.
+pub fn try_decode(input: Bytes) -> Option[(Frame, Bytes)] fails FrameError {
+  if input.size() < 2 {
+    None
+  } else {
+    b0 = byte(input, 0)
+    b1 = byte(input, 1)
+    fin = Int.bit_and(b0, 0x80) != 0
+    rsv = Int.bit_and(b0, 0x70)
+    if rsv != 0 { fail FrameError(message: "RSV bits must be 0") }
+    opcode = Int.bit_and(b0, 0x0F)
+    masked = Int.bit_and(b1, 0x80) != 0
+    len7 = Int.bit_and(b1, 0x7F)
+    length_and_rest(input, 2, len7) match {
+      None -> None
+      Some(len_parts) -> {
+        (payload_len, after_len) = len_parts
+        mask_parts = if masked {
+          if after_len.size() < 4 {
+            None
+          } else {
+            Some((after_len.slice(0, 4).to_list(), after_len.slice(4, after_len.size())))
+          }
+        } else {
+          Some(([], after_len))
+        }
+        mask_parts match {
+          None -> None
+          Some(mp) -> {
+            (mask, after_mask) = mp
+            if after_mask.size() < payload_len {
+              None
+            } else {
+              raw = after_mask.slice(0, payload_len)
+              rest = after_mask.slice(payload_len, after_mask.size())
+              payload = if masked { apply_mask(raw, mask) } else { raw }
+              frame = build(opcode, fin, payload)
+              Some((frame, rest))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+## Whether `frame` is a control frame (Close, Ping, or Pong).
+pub fn is_control(frame: Frame) -> Bool {
+  frame match {
+    Close(_, _) -> True
+    Ping(_)     -> True
+    Pong(_)     -> True
+    _           -> False
+  }
+}
+
+## The close code and reason as a payload (empty if code is omitted by writing Close with
+## code -1 from decode of an empty close payload — callers use `close_payload`).
+pub fn close_payload(code: Int, reason: String) -> Bytes {
+  if code < 0 {
+    Bytes.empty()
+  } else {
+    reason_bytes = Bytes.encode_utf8(reason)
+    bytes_of(
+      [Int.bit_and(Int.shift_right_unsigned(code, 8), 0xFF), Int.bit_and(code, 0xFF)],
+    ).append(reason_bytes)
+  }
+}
+
+fn parts(frame: Frame) -> (Bool, Int, Bytes) {
+  frame match {
+    Continuation(fin:, payload:) -> (fin, OP_CONTINUATION, payload)
+    Text(fin:, payload:)         -> (fin, OP_TEXT, payload)
+    Binary(fin:, payload:)       -> (fin, OP_BINARY, payload)
+    Close(code:, reason:)        -> (True, OP_CLOSE, close_payload(code, reason))
+    Ping(payload:)               -> (True, OP_PING, payload)
+    Pong(payload:)               -> (True, OP_PONG, payload)
+  }
+}
+
+fn build(opcode: Int, fin: Bool, payload: Bytes) -> Frame fails FrameError {
+  if opcode >= 8 {
+    if !fin { fail FrameError(message: "control frames must not be fragmented") }
+    if payload.size() > 125 { fail FrameError(message: "control payload larger than 125 bytes") }
+  }
+  opcode match {
+    0  -> Continuation(fin:, payload:)
+    1 -> {
+      if fin {
+        payload.decode_utf8() match {
+          Some(_) -> Text(fin: True, payload:)
+          None    -> fail FrameError(message: "text payload is not valid UTF-8")
+        }
+      } else {
+        Text(fin: False, payload:)
+      }
+    }
+    2  -> Binary(fin:, payload:)
+    8  -> parse_close(payload)
+    9  -> Ping(payload:)
+    10 -> Pong(payload:)
+    _  -> fail FrameError(message: "unknown opcode #{opcode}")
+  }
+}
+
+fn parse_close(payload: Bytes) -> Frame fails FrameError {
+  if payload.is_empty() {
+    Close(code: 1005, reason: "")
+  } else if payload.size() == 1 {
+    fail FrameError(message: "close payload of 1 byte")
+  } else {
+    code = Int.bit_or(Int.shift_left(byte(payload, 0), 8), byte(payload, 1))
+    reason_bytes = payload.slice(2, payload.size())
+    reason_bytes.decode_utf8() match {
+      Some(reason) -> Close(code:, reason:)
+      None         -> fail FrameError(message: "close reason is not valid UTF-8")
+    }
+  }
+}
+
+fn length_and_rest(input: Bytes, at: Int, len7: Int) -> Option[(Int, Bytes)] fails FrameError {
+  if len7 < 126 {
+    Some((len7, input.slice(at, input.size())))
+  } else if len7 == 126 {
+    if input.size() < at + 2 {
+      None
+    } else {
+      len = Int.bit_or(Int.shift_left(byte(input, at), 8), byte(input, at + 1))
+      Some((len, input.slice(at + 2, input.size())))
+    }
+  } else {
+    if input.size() < at + 8 {
+      None
+    } else {
+      n = u64_be(input, at)
+      size = size_of_u64(n)
+      Some((size, input.slice(at + 8, input.size())))
+    }
+  }
+}
+
+fn u64_be(b: Bytes, i: Int) -> Int64 {
+  List.range(0, 8).fold(from: Int64.from_int(0), f: |acc, off| {
+    acc.shift_left(8).bit_or(Int64.from_int(byte(b, i + off)))
+  })
+}
+
+fn size_of_u64(n: Int64) -> Int fails FrameError {
+  if n.compare(Int64.from_int(0)) == Less {
+    fail FrameError(message: "negative payload length")
+  }
+  if n.compare(Int64.from_int(0x7FFFFFFF)) == Greater {
+    fail FrameError(message: "payload length does not fit in Bytes")
+  }
+  n.to_int()
+}
+
+fn header_bytes(fin: Bool, opcode: Int, masked: Bool, len: Int) -> Bytes {
+  b0 = Int.bit_or(if fin { 0x80 } else { 0 }, Int.bit_and(opcode, 0x0F))
+  mask_bit = if masked { 0x80 } else { 0 }
+  if len < 126 {
+    bytes_of([b0, Int.bit_or(mask_bit, len)])
+  } else if len < 65536 {
+    bytes_of(
+      [
+        b0,
+        Int.bit_or(mask_bit, 126),
+        Int.bit_and(Int.shift_right_unsigned(len, 8), 0xFF),
+        Int.bit_and(len, 0xFF),
+      ],
+    )
+  } else {
+    n = Int64.from_int(len)
+    bytes_of(
+      [
+        b0,
+        Int.bit_or(mask_bit, 127),
+        Int64.to_int(n.shift_right_unsigned(56).bit_and(Int64.from_int(0xFF))),
+        Int64.to_int(n.shift_right_unsigned(48).bit_and(Int64.from_int(0xFF))),
+        Int64.to_int(n.shift_right_unsigned(40).bit_and(Int64.from_int(0xFF))),
+        Int64.to_int(n.shift_right_unsigned(32).bit_and(Int64.from_int(0xFF))),
+        Int64.to_int(n.shift_right_unsigned(24).bit_and(Int64.from_int(0xFF))),
+        Int64.to_int(n.shift_right_unsigned(16).bit_and(Int64.from_int(0xFF))),
+        Int64.to_int(n.shift_right_unsigned(8).bit_and(Int64.from_int(0xFF))),
+        Int64.to_int(n.bit_and(Int64.from_int(0xFF))),
+      ],
+    )
+  }
+}
+
+fn apply_mask(payload: Bytes, mask: List[Int]) -> Bytes {
+  bytes_of(
+    payload.to_list().enumerate().map(|entry| {
+      (i, b) = entry
+      Int.bit_xor(b, mask.get(i % 4).or(0))
+    }),
+  )
+}
+
+fn mask_key() -> List[Int] uses { Random } {
+  r <- Random
+  n = r.int()
+  [
+    Int.bit_and(Int.shift_right_unsigned(n, 24), 0xFF),
+    Int.bit_and(Int.shift_right_unsigned(n, 16), 0xFF),
+    Int.bit_and(Int.shift_right_unsigned(n, 8), 0xFF),
+    Int.bit_and(n, 0xFF),
+  ]
+}
+
+fn byte(b: Bytes, i: Int) -> Int {
+  b.get(i).or(0)
+}
+
+fn bytes_of(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) match {
+    Some(b) -> b
+    None    -> panic("byte outside 0 to 255: #{inspect(xs)}")
+  }
+}
