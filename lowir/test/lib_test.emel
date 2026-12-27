@@ -1,0 +1,67 @@
+import Lib
+import Lib.{LowirError}
+import Samples
+import Std.Bytes
+
+@test
+fn compiles_emela_source_to_asm_macho_object_and_signed_executable() {
+  src = """
+  pub fn add1(x: Int) -> Int {
+    x + 1
+  }
+
+  pub fn main() -> Int {
+    add1(41)
+  }
+  """
+
+  asm = Lib.compile_to_asm(src) escape {
+    LowirError(..) -> ""
+  }
+  assert String.contains(asm, "_add1:")
+  assert String.contains(asm, "_main:")
+
+  obj = Lib.compile_to_macho_object(src) escape {
+    LowirError(..) -> Bytes.empty()
+  }
+  # Mach-O 64-bit little-endian magic 0xFEEDFACF -> CF FA ED FE
+  assert Bytes.size(obj) > 64
+  assert Bytes.get(obj, 0) == Some(0xCF)
+  assert Bytes.get(obj, 1) == Some(0xFA)
+  assert Bytes.get(obj, 2) == Some(0xED)
+  assert Bytes.get(obj, 3) == Some(0xFE)
+
+  exe = Lib.compile_to_standalone_exec(src, "main") escape {
+    LowirError(..) -> Bytes.empty()
+  }
+  # 16 KiB __TEXT + embedded SHA-256 LC_CODE_SIGNATURE in __LINKEDIT
+  assert Bytes.size(exe) > 16384
+  assert Bytes.get(exe, 0) == Some(0xCF)
+  assert Bytes.get(exe, 1) == Some(0xFA)
+  assert Bytes.get(exe, 2) == Some(0xED)
+  assert Bytes.get(exe, 3) == Some(0xFE)
+}
+
+@test
+fn compiles_ir_sample_module_to_macho_object() {
+  sample_mod = Samples.get_sample("all") match {
+    Some(m) -> m
+    None    -> panic("missing sample `all`")
+  }
+  obj = Lib.compile_module_to_macho_object(sample_mod, Lib.default_options()) escape {
+    LowirError(..) -> Bytes.empty()
+  }
+  assert Bytes.size(obj) > 256
+  assert Bytes.get(obj, 0) == Some(0xCF)
+}
+
+@test
+fn reports_structured_frontend_error_on_invalid_source() {
+  stage = {
+    _ = Lib.compile_to_asm("pub fn broken( -> Int { 1 }")
+    "ok"
+  } escape {
+    LowirError(stage:, ..) -> stage
+  }
+  assert stage == "frontend"
+}

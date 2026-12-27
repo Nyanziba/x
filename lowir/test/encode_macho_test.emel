@@ -1,0 +1,113 @@
+import Arm64.{Arm64Func, Arm64Inst, Cond, FP_REG, LR_REG, SP_REG}
+import Encode.{EncodeError}
+import Lower
+import Macho.{MachoError}
+import Opt
+import Samples
+import Std.Bytes.{Bytes}
+import Std.Map.{Map}
+
+fn encode_word_ok(inst: Arm64Inst) -> Int64 {
+  res = Encode.encode_single_inst("t", inst, 0, Map.empty()) escape {
+    EncodeError(..) -> None
+  }
+  res match {
+    Some((w, _)) -> w
+    None         -> -1
+  }
+}
+
+@test
+fn encodes_core_aarch64_instructions_bit_accurately() {
+  # RET == 0xD65F03C0
+  assert encode_word_ok(Arm64Inst.Ret) == 0xD65F_03C0
+  # MOV x29, sp  => ADD x29, sp, #0 == 0x910003FD
+  assert encode_word_ok(Arm64Inst.MovReg(dst: FP_REG, src: SP_REG)) == 0x9100_03FD
+  # MOV x0, x19  => ORR x0, xzr, x19 == 0xAA1303E0
+  assert encode_word_ok(Arm64Inst.MovReg(dst: 0, src: 19)) == 0xAA13_03E0
+  # MOVZ x9, #42 == 0xD2800549
+  assert encode_word_ok(Arm64Inst.Movz(dst: 9, imm16: 42, shift: 0)) == 0xD280_0549
+  # MOVN x9, #0  == 0x92800009 (loads -1)
+  assert encode_word_ok(Arm64Inst.Movn(dst: 9, imm16: 0, shift: 0)) == 0x9280_0009
+  # ADD x9, x9, x10 == 0x8B0A0129
+  assert encode_word_ok(Arm64Inst.AddReg(dst: 9, lhs: 9, rhs: 10)) == 0x8B0A_0129
+  # SUB sp, sp, #32 == 0xD10083FF
+  assert encode_word_ok(Arm64Inst.SubImm(dst: SP_REG, src: SP_REG, imm12: 32)) == 0xD100_83FF
+  # STP x29, x30, [sp] == 0xA9007BFD
+  assert encode_word_ok(Arm64Inst.StpOffset(reg1: FP_REG, reg2: LR_REG, base: SP_REG, offset: 0))
+    == 0xA900_7BFD
+  # LDP x29, x30, [sp] == 0xA9407BFD
+  assert encode_word_ok(Arm64Inst.LdpOffset(reg1: FP_REG, reg2: LR_REG, base: SP_REG, offset: 0))
+    == 0xA940_7BFD
+  # STR x19, [x29, #16] == 0xF9000BB3
+  assert encode_word_ok(Arm64Inst.StrOffset(src: 19, base: FP_REG, offset: 16)) == 0xF900_0BB3
+  # LDR x19, [x29, #16] == 0xF9400BB3
+  assert encode_word_ok(Arm64Inst.LdrOffset(dst: 19, base: FP_REG, offset: 16)) == 0xF940_0BB3
+  # CMP x19, x9 => SUBS xzr, x19, x9 == 0xEB09027F
+  assert encode_word_ok(Arm64Inst.CmpReg(lhs: 19, rhs: 9)) == 0xEB09_027F
+  # CSET x9, lt => CSINC x9, xzr, xzr, ge (cond=10) == 0x9A9FA7E9
+  assert encode_word_ok(Arm64Inst.Cset(dst: 9, cond: Cond.Lt)) == 0x9A9F_A7E9
+}
+
+@test
+fn resolves_forward_and_backward_branches_and_relocations() {
+  f = Arm64Func(
+    name: "loop_test",
+    insts: [
+      Arm64Inst.Label("L_head"),
+      Arm64Inst.Cbz(reg: 9, label: "L_exit"), # word 0 -> target word 3 (delta = +3)
+      Arm64Inst.Bl(symbol: "_helper"), # word 1 -> reloc at byte offset 4
+      Arm64Inst.Branch(label: "L_head"), # word 2 -> target word 0 (delta = -2)
+      Arm64Inst.Label("L_exit"),
+      Arm64Inst.Ret, # word 3
+    ],
+  )
+  enc_opt = Some(Encode.encode_func(f, 0)) escape {
+    EncodeError(..) -> None
+  }
+  enc_opt match {
+    None -> assert False
+    Some(ef) -> {
+      assert List.length(ef.words) == 4
+      # word 0: cbz x9, +3 => 0xB4000000 | (3 << 5) | 9 == 0xB4000069
+      assert List.get(ef.words, 0) == Some(0xB400_0069)
+      # word 1: bl 0 == 0x94000000 with relocation at offset 4
+      assert List.get(ef.words, 1) == Some(0x9400_0000)
+      assert ef.relocs == [Encode.Reloc(offset: 4, symbol: "_helper")]
+      # word 2: b -2 => 0x14000000 | ((-2) & 0x03FFFFFF) == 0x17FFFFFE
+      assert List.get(ef.words, 2) == Some(0x17FF_FFFE)
+      # word 3: ret
+      assert List.get(ef.words, 3) == Some(0xD65F_03C0)
+    }
+  }
+}
+
+@test
+fn emits_valid_macho_64_arm64_header_and_symbols() {
+  Samples.get_sample("all") match {
+    None -> assert False
+    Some(m) -> {
+      arm_funcs = Lower.compile_module(Opt.optimize_module(m))
+      obj_opt = {
+        enc = Encode.encode_module(arm_funcs)
+        Some(Macho.emit_object(enc))
+      } escape {
+        EncodeError(..) -> None
+        MachoError(..)  -> None
+      }
+      obj_opt match {
+        None -> assert False
+        Some(obj) -> {
+          # MH_MAGIC_64 = 0xFEEDFACF in little-endian: cf fa ed fe
+          assert Bytes.slice(obj, 0, 4) == Bytes.hex("cffaedfe")
+          # CPU_TYPE_ARM64 = 0x0100000C in little-endian: 0c 00 00 01
+          assert Bytes.slice(obj, 4, 8) == Bytes.hex("0c000001")
+          # MH_OBJECT = 1
+          assert Bytes.slice(obj, 12, 16) == Bytes.hex("01000000")
+          # Must be non-trivial (header + code + relocs + symtab + strtab)
+          assert Bytes.size(obj) > 400
+        }
+      }
+    }
+  }
+}

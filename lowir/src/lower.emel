@@ -1,0 +1,2028 @@
+# Instruction selection, two-bank frame layout (GPR + FPR/NEON), parallel-move resolution,
+# automatic LD3.2D/ST3.2D AoS vector fusion, compare-branch fusion, and peephole pass.
+
+import Arm64.{Arm64Func, Arm64Inst, Cond, FP_REG, LR_REG, SP_REG}
+import Ir.{Block, Func, Inst, Module, Op, Param, Term, Ty}
+import Peephole
+import Regalloc.{AllocConfig, Location, RegAllocResult}
+import Std.Map.{Map}
+
+const SCRATCH_A = 16
+const SCRATCH_B = 17
+const FSCRATCH_0 = 28
+const FSCRATCH_A = 29
+const FSCRATCH_B = 30
+const FSCRATCH_C = 31
+
+pub type Move(dst: Location, src: Location) derive Eq, Show
+
+type FrameLayout(
+  callee_gprs: List[Int],
+  callee_fprs: List[Int],
+  callee_gpr_base: Int,
+  callee_fpr_base: Int,
+  spill_base_offset: Int,
+  frame_size: Int,
+)
+
+fn align16(n: Int) -> Int {
+  rem = n % 16
+  if rem == 0 { n } else { n + (16 - rem) }
+}
+
+fn compute_frame_layout(alloc: RegAllocResult) -> FrameLayout {
+  gpr_bytes = align16(List.length(alloc.used_callee_regs) * 8)
+  fpr_bytes = List.length(alloc.used_callee_fregs) * 16
+  spill_bytes = alloc.spill_slots * 16
+  callee_gpr_base = 16
+  callee_fpr_base = 16 + gpr_bytes
+  spill_base = 16 + gpr_bytes + fpr_bytes
+  total = spill_base + spill_bytes
+  FrameLayout(
+    callee_gprs: alloc.used_callee_regs,
+    callee_fprs: alloc.used_callee_fregs,
+    callee_gpr_base:,
+    callee_fpr_base:,
+    spill_base_offset: spill_base,
+    frame_size: total,
+  )
+}
+
+fn spill_offset(layout: FrameLayout, slot: Int) -> Int {
+  layout.spill_base_offset + slot * 16
+}
+
+pub fn emit_load_imm64(dst: Int, value: Int64) -> List[Arm64Inst] {
+  zero = Int64.from_int(0)
+  max16 = Int64.from_int(65535)
+  min_neg16 = Int64.from_int(-65536)
+  if value >= zero && value <= max16 {
+    [Arm64Inst.Movz(dst:, imm16: Int64.to_int(value), shift: 0)]
+  } else if value >= min_neg16 && value < zero {
+    inv = Int64.to_int(Int64.from_int(-1) - value)
+    [Arm64Inst.Movn(dst:, imm16: inv, shift: 0)]
+  } else {
+    mask = Int64.from_int(65535)
+    c0 = Int64.to_int(Int64.bit_and(value, mask))
+    c1 = Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(value, by: 16), mask))
+    c2 = Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(value, by: 32), mask))
+    c3 = Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(value, by: 48), mask))
+    insts0 = [Arm64Inst.Movz(dst:, imm16: c0, shift: 0)]
+    insts1 = if c1 != 0 {
+      List.append(insts0, [Arm64Inst.Movk(dst:, imm16: c1, shift: 16)])
+    } else {
+      insts0
+    }
+    insts2 = if c2 != 0 {
+      List.append(insts1, [Arm64Inst.Movk(dst:, imm16: c2, shift: 32)])
+    } else {
+      insts1
+    }
+    if c3 != 0 {
+      List.append(insts2, [Arm64Inst.Movk(dst:, imm16: c3, shift: 48)])
+    } else {
+      insts2
+    }
+  }
+}
+
+fn emit_single_move(layout: FrameLayout, dst: Location, src: Location) -> List[Arm64Inst] {
+  (dst, src) match {
+    (Location.Reg(d), Location.Reg(s)) -> {
+      if d == s { [] } else { [Arm64Inst.MovReg(dst: d, src: s)] }
+    }
+    (Location.FReg(d), Location.FReg(s)) -> {
+      if d == s { [] } else { [Arm64Inst.FMovReg(dst: d, src: s)] }
+    }
+    (Location.VReg(d), Location.VReg(s)) -> {
+      if d == s { [] } else { [Arm64Inst.VMovReg(dst: d, src: s)] }
+    }
+    (Location.Reg(d), Location.Stack(slot)) -> {
+      [Arm64Inst.LdrOffset(dst: d, base: FP_REG, offset: spill_offset(layout, slot))]
+    }
+    (Location.Stack(slot), Location.Reg(s)) -> {
+      [Arm64Inst.StrOffset(src: s, base: FP_REG, offset: spill_offset(layout, slot))]
+    }
+    (Location.FReg(d), Location.Stack(slot)) -> {
+      [Arm64Inst.FLdrOffset(dst: d, base: FP_REG, offset: spill_offset(layout, slot))]
+    }
+    (Location.Stack(slot), Location.FReg(s)) -> {
+      [Arm64Inst.FStrOffset(src: s, base: FP_REG, offset: spill_offset(layout, slot))]
+    }
+    (Location.VReg(d), Location.Stack(slot)) -> {
+      [Arm64Inst.VLdrOffset(dst: d, base: FP_REG, offset: spill_offset(layout, slot))]
+    }
+    (Location.Stack(slot), Location.VReg(s)) -> {
+      [Arm64Inst.VStrOffset(src: s, base: FP_REG, offset: spill_offset(layout, slot))]
+    }
+    (Location.Stack(d_slot), Location.Stack(s_slot)) -> {
+      if d_slot == s_slot {
+        []
+      } else {
+        [
+          Arm64Inst.VLdrOffset(dst: FSCRATCH_A, base: FP_REG, offset: spill_offset(layout, s_slot)),
+          Arm64Inst.VStrOffset(src: FSCRATCH_A, base: FP_REG, offset: spill_offset(layout, d_slot)),
+        ]
+      }
+    }
+    _ -> []
+  }
+}
+
+pub fn resolve_parallel_moves_steps(moves: List[Move]) -> List[Move] {
+  non_trivial = List.filter(moves, |m| m.dst != m.src)
+  resolve_loop(non_trivial, [], 256)
+}
+
+fn cycle_temp_for(loc: Location) -> Location {
+  loc match {
+    Location.FReg(_) -> Location.FReg(FSCRATCH_C)
+    Location.VReg(_) -> Location.VReg(FSCRATCH_C)
+    _                -> Location.Reg(SCRATCH_B)
+  }
+}
+
+fn resolve_loop(pending: List[Move], acc: List[Move], fuel: Int) -> List[Move] {
+  if fuel <= 0 {
+    List.reverse(acc)
+  } else {
+    pending match {
+      [] -> List.reverse(acc)
+      _ -> {
+        ready_opt = List.find(pending, |m| List.any(pending, |other| other.src == m.dst) == False)
+        ready_opt match {
+          Some(ready) -> {
+            rest = List.filter(pending, |m| m != ready)
+            resolve_loop(rest, [ready, ..acc], fuel - 1)
+          }
+          None -> {
+            pending match {
+              [] -> List.reverse(acc)
+              [first, ..] -> {
+                saved_loc = first.dst
+                tmp = cycle_temp_for(saved_loc)
+                save_move = Move(dst: tmp, src: saved_loc)
+                rewritten = List.map(
+                  pending,
+                  |m| if m.src == saved_loc {
+                    Move(dst: m.dst, src: tmp)
+                  } else {
+                    m
+                  },
+                )
+                resolve_loop(rewritten, [save_move, ..acc], fuel - 1)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn emit_parallel_moves(layout: FrameLayout, moves: List[Move]) -> List[Arm64Inst] {
+  steps = resolve_parallel_moves_steps(moves)
+  List.flat_map(steps, |m| emit_single_move(layout, m.dst, m.src))
+}
+
+fn lookup_loc(alloc: RegAllocResult, v: Int) -> Location {
+  Map.get(alloc.locations, v) match {
+    Some(loc) -> loc
+    None      -> Location.Reg(SCRATCH_A)
+  }
+}
+
+fn lookup_ty(alloc: RegAllocResult, v: Int) -> Ty {
+  Map.get(alloc.val_types, v) |> Option.or(Ty.Int)
+}
+
+fn load_gpr(layout: FrameLayout, loc: Location, fallback: Int) -> (Int, List[Arm64Inst]) {
+  loc match {
+    Location.Reg(r) -> (r, [])
+    Location.Stack(slot) -> (
+      fallback,
+      [Arm64Inst.LdrOffset(dst: fallback, base: FP_REG, offset: spill_offset(layout, slot))],
+    )
+    _               -> (fallback, [])
+  }
+}
+
+fn store_gpr(layout: FrameLayout, dst_loc: Location, src_reg: Int) -> List[Arm64Inst] {
+  dst_loc match {
+    Location.Reg(r) -> if r == src_reg { [] } else { [Arm64Inst.MovReg(dst: r, src: src_reg)] }
+    Location.Stack(slot) -> [
+      Arm64Inst.StrOffset(src: src_reg, base: FP_REG, offset: spill_offset(layout, slot)),
+    ]
+    _               -> []
+  }
+}
+
+fn dest_gpr(dst_loc: Location) -> Int {
+  dst_loc match {
+    Location.Reg(r) -> r
+    _               -> SCRATCH_A
+  }
+}
+
+fn load_fpr(layout: FrameLayout, loc: Location, fallback: Int) -> (Int, List[Arm64Inst]) {
+  loc match {
+    Location.FReg(r) -> (r, [])
+    Location.Stack(slot) -> (
+      fallback,
+      [Arm64Inst.FLdrOffset(dst: fallback, base: FP_REG, offset: spill_offset(layout, slot))],
+    )
+    _                -> (fallback, [])
+  }
+}
+
+fn store_fpr(layout: FrameLayout, dst_loc: Location, src_reg: Int) -> List[Arm64Inst] {
+  dst_loc match {
+    Location.FReg(r) -> if r == src_reg { [] } else { [Arm64Inst.FMovReg(dst: r, src: src_reg)] }
+    Location.Stack(slot) -> [
+      Arm64Inst.FStrOffset(src: src_reg, base: FP_REG, offset: spill_offset(layout, slot)),
+    ]
+    _                -> []
+  }
+}
+
+fn dest_fpr(dst_loc: Location) -> Int {
+  dst_loc match {
+    Location.FReg(r) -> r
+    _                -> FSCRATCH_A
+  }
+}
+
+fn load_vreg(layout: FrameLayout, loc: Location, fallback: Int) -> (Int, List[Arm64Inst]) {
+  loc match {
+    Location.VReg(r) -> (r, [])
+    Location.Stack(slot) -> (
+      fallback,
+      [Arm64Inst.VLdrOffset(dst: fallback, base: FP_REG, offset: spill_offset(layout, slot))],
+    )
+    _                -> (fallback, [])
+  }
+}
+
+fn store_vreg(layout: FrameLayout, dst_loc: Location, src_reg: Int) -> List[Arm64Inst] {
+  dst_loc match {
+    Location.VReg(r) -> if r == src_reg { [] } else { [Arm64Inst.VMovReg(dst: r, src: src_reg)] }
+    Location.Stack(slot) -> [
+      Arm64Inst.VStrOffset(src: src_reg, base: FP_REG, offset: spill_offset(layout, slot)),
+    ]
+    _                -> []
+  }
+}
+
+fn dest_vreg(dst_loc: Location) -> Int {
+  dst_loc match {
+    Location.VReg(r) -> r
+    _                -> FSCRATCH_A
+  }
+}
+
+fn emit_binop(
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  dst: Int,
+  lhs: Int,
+  rhs: Int,
+  make_inst: fn(Int, Int, Int) -> Arm64Inst,
+) -> List[Arm64Inst] {
+  (lreg, load_l) = load_gpr(layout, lookup_loc(alloc, lhs), SCRATCH_A)
+  (rreg, load_r) = load_gpr(layout, lookup_loc(alloc, rhs), SCRATCH_B)
+  dst_loc = lookup_loc(alloc, dst)
+  dreg = dest_gpr(dst_loc)
+  List.flatten([load_l, load_r, [make_inst(dreg, lreg, rreg)], store_gpr(layout, dst_loc, dreg)])
+}
+
+fn emit_fbinop(
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  dst: Int,
+  lhs: Int,
+  rhs: Int,
+  make_inst: fn(Int, Int, Int) -> Arm64Inst,
+) -> List[Arm64Inst] {
+  (lreg, load_l) = load_fpr(layout, lookup_loc(alloc, lhs), FSCRATCH_A)
+  (rreg, load_r) = load_fpr(layout, lookup_loc(alloc, rhs), FSCRATCH_B)
+  dst_loc = lookup_loc(alloc, dst)
+  dreg = dest_fpr(dst_loc)
+  List.flatten([load_l, load_r, [make_inst(dreg, lreg, rreg)], store_fpr(layout, dst_loc, dreg)])
+}
+
+fn emit_vbinop(
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  dst: Int,
+  lhs: Int,
+  rhs: Int,
+  make_inst: fn(Int, Int, Int) -> Arm64Inst,
+) -> List[Arm64Inst] {
+  (lreg, load_l) = load_vreg(layout, lookup_loc(alloc, lhs), FSCRATCH_A)
+  (rreg, load_r) = load_vreg(layout, lookup_loc(alloc, rhs), FSCRATCH_B)
+  dst_loc = lookup_loc(alloc, dst)
+  dreg = dest_vreg(dst_loc)
+  List.flatten([load_l, load_r, [make_inst(dreg, lreg, rreg)], store_vreg(layout, dst_loc, dreg)])
+}
+
+fn emit_cmp(
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  dst: Int,
+  lhs: Int,
+  rhs: Int,
+  cond: Cond,
+) -> List[Arm64Inst] {
+  (lreg, load_l) = load_gpr(layout, lookup_loc(alloc, lhs), SCRATCH_A)
+  (rreg, load_r) = load_gpr(layout, lookup_loc(alloc, rhs), SCRATCH_B)
+  dst_loc = lookup_loc(alloc, dst)
+  dreg = dest_gpr(dst_loc)
+  cmp_insts = [Arm64Inst.CmpReg(lhs: lreg, rhs: rreg), Arm64Inst.Cset(dst: dreg, cond:)]
+  List.flatten([load_l, load_r, cmp_insts, store_gpr(layout, dst_loc, dreg)])
+}
+
+fn emit_fcmp(
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  dst: Int,
+  lhs: Int,
+  rhs: Int,
+  cond: Cond,
+) -> List[Arm64Inst] {
+  (lreg, load_l) = load_fpr(layout, lookup_loc(alloc, lhs), FSCRATCH_A)
+  (rreg, load_r) = load_fpr(layout, lookup_loc(alloc, rhs), FSCRATCH_B)
+  dst_loc = lookup_loc(alloc, dst)
+  dreg = dest_gpr(dst_loc)
+  cmp_insts = [Arm64Inst.FCmpReg(lhs: lreg, rhs: rreg), Arm64Inst.Cset(dst: dreg, cond:)]
+  List.flatten([load_l, load_r, cmp_insts, store_gpr(layout, dst_loc, dreg)])
+}
+
+fn emit_scmp(
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  dst: Int,
+  lhs: Int,
+  rhs: Int,
+  cond: Cond,
+) -> List[Arm64Inst] {
+  (lreg, load_l) = load_fpr(layout, lookup_loc(alloc, lhs), FSCRATCH_A)
+  (rreg, load_r) = load_fpr(layout, lookup_loc(alloc, rhs), FSCRATCH_B)
+  dst_loc = lookup_loc(alloc, dst)
+  dreg = dest_gpr(dst_loc)
+  cmp_insts = [Arm64Inst.SCmpReg(lhs: lreg, rhs: rreg), Arm64Inst.Cset(dst: dreg, cond:)]
+  List.flatten([load_l, load_r, cmp_insts, store_gpr(layout, dst_loc, dreg)])
+}
+
+fn build_aapcs_arg_moves(alloc: RegAllocResult, args: List[Int]) -> List[Move] {
+  (_, _, rev_moves) = List.fold(args, (0, 0, []), |state, arg_v| {
+    (g_idx, f_idx, acc) = state
+    lookup_ty(alloc, arg_v) match {
+      Ty.Int -> (
+        g_idx + 1,
+        f_idx,
+        [Move(dst: Location.Reg(g_idx), src: lookup_loc(alloc, arg_v)), ..acc],
+      )
+      Ty.Float -> (
+        g_idx,
+        f_idx + 1,
+        [Move(dst: Location.FReg(f_idx), src: lookup_loc(alloc, arg_v)), ..acc],
+      )
+      Ty.Float32 -> (
+        g_idx,
+        f_idx + 1,
+        [Move(dst: Location.FReg(f_idx), src: lookup_loc(alloc, arg_v)), ..acc],
+      )
+      Ty.Vec2 -> (
+        g_idx,
+        f_idx + 1,
+        [Move(dst: Location.VReg(f_idx), src: lookup_loc(alloc, arg_v)), ..acc],
+      )
+      Ty.Vec4 -> (
+        g_idx,
+        f_idx + 1,
+        [Move(dst: Location.VReg(f_idx), src: lookup_loc(alloc, arg_v)), ..acc],
+      )
+    }
+  })
+  List.reverse(rev_moves)
+}
+
+fn build_aapcs_param_moves(alloc: RegAllocResult, params: List[Param]) -> List[Move] {
+  (_, _, rev_moves) = List.fold(params, (0, 0, []), |state, p| {
+    (g_idx, f_idx, acc) = state
+    p.ty match {
+      Ty.Int -> (
+        g_idx + 1,
+        f_idx,
+        [Move(dst: lookup_loc(alloc, p.id), src: Location.Reg(g_idx)), ..acc],
+      )
+      Ty.Float -> (
+        g_idx,
+        f_idx + 1,
+        [Move(dst: lookup_loc(alloc, p.id), src: Location.FReg(f_idx)), ..acc],
+      )
+      Ty.Float32 -> (
+        g_idx,
+        f_idx + 1,
+        [Move(dst: lookup_loc(alloc, p.id), src: Location.FReg(f_idx)), ..acc],
+      )
+      Ty.Vec2 -> (
+        g_idx,
+        f_idx + 1,
+        [Move(dst: lookup_loc(alloc, p.id), src: Location.VReg(f_idx)), ..acc],
+      )
+      Ty.Vec4 -> (
+        g_idx,
+        f_idx + 1,
+        [Move(dst: lookup_loc(alloc, p.id), src: Location.VReg(f_idx)), ..acc],
+      )
+    }
+  })
+  List.reverse(rev_moves)
+}
+
+fn lower_inst(layout: FrameLayout, alloc: RegAllocResult, inst: Inst) -> List[Arm64Inst] {
+  dst_loc = lookup_loc(alloc, inst.dst)
+  inst.op match {
+    Op.Const(n) -> {
+      dreg = dest_gpr(dst_loc)
+      List.append(emit_load_imm64(dreg, n), store_gpr(layout, dst_loc, dreg))
+    }
+    Op.Copy(src) -> emit_single_move(layout, dst_loc, lookup_loc(alloc, src))
+    Op.Add(a, b) -> emit_binop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.AddReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.AddImm(a, k) -> {
+      (lreg, load_l) = load_gpr(layout, lookup_loc(alloc, a), SCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [
+          load_l,
+          [Arm64Inst.AddImm(dst: dreg, src: lreg, imm12: k)],
+          store_gpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.Sub(a, b) -> emit_binop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.SubReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.SubImm(a, k) -> {
+      (lreg, load_l) = load_gpr(layout, lookup_loc(alloc, a), SCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [
+          load_l,
+          [Arm64Inst.SubImm(dst: dreg, src: lreg, imm12: k)],
+          store_gpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.Mul(a, b) -> emit_binop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.MulReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.Div(a, b) -> emit_binop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.SdivReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.Rem(a, b) -> {
+      (lreg, load_l) = load_gpr(layout, lookup_loc(alloc, a), SCRATCH_A)
+      (rreg, load_r) = load_gpr(layout, lookup_loc(alloc, b), SCRATCH_B)
+      dreg = dest_gpr(dst_loc)
+      qreg = 0
+      body = [
+        Arm64Inst.SdivReg(dst: qreg, lhs: lreg, rhs: rreg),
+        Arm64Inst.MsubReg(dst: dreg, mul_lhs: qreg, mul_rhs: rreg, sub_from: lreg),
+      ]
+      List.flatten([load_l, load_r, body, store_gpr(layout, dst_loc, dreg)])
+    }
+    Op.Eq(a, b)  -> emit_cmp(layout, alloc, inst.dst, a, b, Cond.Eq)
+    Op.Ne(a, b)  -> emit_cmp(layout, alloc, inst.dst, a, b, Cond.Ne)
+    Op.Lt(a, b)  -> emit_cmp(layout, alloc, inst.dst, a, b, Cond.Lt)
+    Op.Le(a, b)  -> emit_cmp(layout, alloc, inst.dst, a, b, Cond.Le)
+    Op.Gt(a, b)  -> emit_cmp(layout, alloc, inst.dst, a, b, Cond.Gt)
+    Op.Ge(a, b)  -> emit_cmp(layout, alloc, inst.dst, a, b, Cond.Ge)
+    Op.BitAnd(a, b) -> emit_binop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.AndReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.BitOr(a, b) -> emit_binop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.OrrReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.BitXor(a, b) -> emit_binop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.EorReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.ShlImm(a, shift) -> {
+      (lreg, load_l) = load_gpr(layout, lookup_loc(alloc, a), SCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [
+          load_l,
+          [Arm64Inst.LslImm(dst: dreg, src: lreg, shift:)],
+          store_gpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.Sxtw(a) -> {
+      (lreg, load_l) = load_gpr(layout, lookup_loc(alloc, a), SCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [load_l, [Arm64Inst.SxtwReg(dst: dreg, src: lreg)], store_gpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.Select(cond:, tval:, fval:) -> {
+      (creg, load_c) = load_gpr(layout, lookup_loc(alloc, cond), 0)
+      (treg, load_t) = load_gpr(layout, lookup_loc(alloc, tval), SCRATCH_A)
+      (freg, load_f) = load_gpr(layout, lookup_loc(alloc, fval), SCRATCH_B)
+      dreg = dest_gpr(dst_loc)
+      body = [
+        Arm64Inst.CmpImmZero(src: creg),
+        Arm64Inst.Csel(dst: dreg, lhs: treg, rhs: freg, cond: Cond.Ne),
+      ]
+      List.flatten([load_c, load_t, load_f, body, store_gpr(layout, dst_loc, dreg)])
+    }
+    Op.CondInc(base:, cond:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (creg, load_c) = load_gpr(layout, lookup_loc(alloc, cond), SCRATCH_B)
+      dreg = dest_gpr(dst_loc)
+      body = [
+        Arm64Inst.CmpImmZero(src: creg),
+        Arm64Inst.Csinc(dst: dreg, lhs: breg, rhs: breg, cond: Cond.Eq),
+      ]
+      List.flatten([load_b, load_c, body, store_gpr(layout, dst_loc, dreg)])
+    }
+    Op.FConst(bits) -> {
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [
+          emit_load_imm64(SCRATCH_A, bits),
+          [Arm64Inst.FMovFromGpr(dst: dreg, src: SCRATCH_A)],
+          store_fpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.FAdd(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.FAddReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.FSub(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.FSubReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.FMul(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.FMulReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.FDiv(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.FDivReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.FMAdd(a, b, c) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      (breg, load_b) = load_fpr(layout, lookup_loc(alloc, b), FSCRATCH_B)
+      (creg, load_c) = load_fpr(layout, lookup_loc(alloc, c), FSCRATCH_C)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [
+          load_a,
+          load_b,
+          load_c,
+          [Arm64Inst.FMAddReg(dst: dreg, mul_lhs: areg, mul_rhs: breg, acc: creg)],
+          store_fpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.FSqrt(a) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.FSqrtReg(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.FFloor(a) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.FrintmReg(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.FMin(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.FMinReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.FLt(a, b) -> emit_fcmp(layout, alloc, inst.dst, a, b, Cond.Mi)
+    Op.FLe(a, b) -> emit_fcmp(layout, alloc, inst.dst, a, b, Cond.Ls)
+    Op.FGt(a, b) -> emit_fcmp(layout, alloc, inst.dst, a, b, Cond.Gt)
+    Op.FGe(a, b) -> emit_fcmp(layout, alloc, inst.dst, a, b, Cond.Ge)
+    Op.InBox3(x:, y:, z:, lo:, hi:) -> {
+      (xr, lx) = load_fpr(layout, lookup_loc(alloc, x), FSCRATCH_A)
+      (yr, ly) = load_fpr(layout, lookup_loc(alloc, y), FSCRATCH_B)
+      (zr, lz) = load_fpr(layout, lookup_loc(alloc, z), FSCRATCH_C)
+      (lor, llo) = load_fpr(layout, lookup_loc(alloc, lo), 0)
+      (hir, lhi) = load_fpr(layout, lookup_loc(alloc, hi), 1)
+      dreg = dest_gpr(dst_loc)
+      body = [
+        Arm64Inst.FCmpReg(lhs: xr, rhs: lor),
+        Arm64Inst.FCcmpReg(lhs: xr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.FCcmpReg(lhs: yr, rhs: lor, nzcv: 8, cond: Cond.Ls),
+        Arm64Inst.FCcmpReg(lhs: yr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.FCcmpReg(lhs: zr, rhs: lor, nzcv: 8, cond: Cond.Ls),
+        Arm64Inst.FCcmpReg(lhs: zr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.Cset(dst: dreg, cond: Cond.Ls),
+      ]
+      List.flatten([lx, ly, lz, llo, lhi, body, store_gpr(layout, dst_loc, dreg)])
+    }
+    Op.InGrid3(fx:, fy:, fz:, zero:, nx:, ny:, nz:) -> {
+      (fxr, lfx) = load_fpr(layout, lookup_loc(alloc, fx), FSCRATCH_A)
+      (fyr, lfy) = load_fpr(layout, lookup_loc(alloc, fy), FSCRATCH_B)
+      (fzr, lfz) = load_fpr(layout, lookup_loc(alloc, fz), FSCRATCH_C)
+      (zr, lz) = load_fpr(layout, lookup_loc(alloc, zero), 0)
+      (nxr, lnx) = load_fpr(layout, lookup_loc(alloc, nx), 1)
+      (nyr, lny) = load_fpr(layout, lookup_loc(alloc, ny), 2)
+      (nzr, lnz) = load_fpr(layout, lookup_loc(alloc, nz), 3)
+      dreg = dest_gpr(dst_loc)
+      body = [
+        Arm64Inst.FCmpReg(lhs: fxr, rhs: zr),
+        Arm64Inst.FCcmpReg(lhs: fxr, rhs: nxr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.FCcmpReg(lhs: fyr, rhs: zr, nzcv: 8, cond: Cond.Mi),
+        Arm64Inst.FCcmpReg(lhs: fyr, rhs: nyr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.FCcmpReg(lhs: fzr, rhs: zr, nzcv: 8, cond: Cond.Mi),
+        Arm64Inst.FCcmpReg(lhs: fzr, rhs: nzr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.Cset(dst: dreg, cond: Cond.Mi),
+      ]
+      List.flatten([lfx, lfy, lfz, lz, lnx, lny, lnz, body, store_gpr(layout, dst_loc, dreg)])
+    }
+    Op.I64ToF64(a) -> {
+      (areg, load_a) = load_gpr(layout, lookup_loc(alloc, a), SCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.ScvtfReg(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.F64ToI64(a) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.FcvtzsReg(dst: dreg, src: areg)], store_gpr(layout, dst_loc, dreg)],
+      )
+    }
+    # 32-bit scalar float (Float32 / S-registers) lowering
+    Op.SConst(bits) -> {
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [
+          emit_load_imm64(SCRATCH_A, bits),
+          [Arm64Inst.SMovFromW(dst: dreg, src: SCRATCH_A)],
+          store_fpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.SAdd(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.SAddReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.SSub(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.SSubReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.SMul(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.SMulReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.SDiv(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.SDivReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.SMAdd(a, b, c) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      (breg, load_b) = load_fpr(layout, lookup_loc(alloc, b), FSCRATCH_B)
+      (creg, load_c) = load_fpr(layout, lookup_loc(alloc, c), FSCRATCH_C)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [
+          load_a,
+          load_b,
+          load_c,
+          [Arm64Inst.SMAddReg(dst: dreg, mul_lhs: areg, mul_rhs: breg, acc: creg)],
+          store_fpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.SFloor(a) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.SFrintmReg(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.SMin(a, b) -> emit_fbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.SMinReg(dst: d, lhs: l, rhs: r),
+    )
+    Op.SLt(a, b) -> emit_scmp(layout, alloc, inst.dst, a, b, Cond.Mi)
+    Op.SLe(a, b) -> emit_scmp(layout, alloc, inst.dst, a, b, Cond.Ls)
+    Op.SGt(a, b) -> emit_scmp(layout, alloc, inst.dst, a, b, Cond.Gt)
+    Op.SGe(a, b) -> emit_scmp(layout, alloc, inst.dst, a, b, Cond.Ge)
+    Op.SInBox3(x:, y:, z:, lo:, hi:) -> {
+      (xr, lx) = load_fpr(layout, lookup_loc(alloc, x), FSCRATCH_A)
+      (yr, ly) = load_fpr(layout, lookup_loc(alloc, y), FSCRATCH_B)
+      (zr, lz) = load_fpr(layout, lookup_loc(alloc, z), FSCRATCH_C)
+      (lor, llo) = load_fpr(layout, lookup_loc(alloc, lo), 0)
+      (hir, lhi) = load_fpr(layout, lookup_loc(alloc, hi), 1)
+      dreg = dest_gpr(dst_loc)
+      body = [
+        Arm64Inst.SCmpReg(lhs: xr, rhs: lor),
+        Arm64Inst.SCcmpReg(lhs: xr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.SCcmpReg(lhs: yr, rhs: lor, nzcv: 8, cond: Cond.Ls),
+        Arm64Inst.SCcmpReg(lhs: yr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.SCcmpReg(lhs: zr, rhs: lor, nzcv: 8, cond: Cond.Ls),
+        Arm64Inst.SCcmpReg(lhs: zr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.Cset(dst: dreg, cond: Cond.Ls),
+      ]
+      List.flatten([lx, ly, lz, llo, lhi, body, store_gpr(layout, dst_loc, dreg)])
+    }
+    Op.SInGrid3(fx:, fy:, fz:, zero:, nx:, ny:, nz:) -> {
+      (fxr, lfx) = load_fpr(layout, lookup_loc(alloc, fx), FSCRATCH_A)
+      (fyr, lfy) = load_fpr(layout, lookup_loc(alloc, fy), FSCRATCH_B)
+      (fzr, lfz) = load_fpr(layout, lookup_loc(alloc, fz), FSCRATCH_C)
+      (zr, lz) = load_fpr(layout, lookup_loc(alloc, zero), 0)
+      (nxr, lnx) = load_fpr(layout, lookup_loc(alloc, nx), 1)
+      (nyr, lny) = load_fpr(layout, lookup_loc(alloc, ny), 2)
+      (nzr, lnz) = load_fpr(layout, lookup_loc(alloc, nz), 3)
+      dreg = dest_gpr(dst_loc)
+      body = [
+        Arm64Inst.SCmpReg(lhs: fxr, rhs: zr),
+        Arm64Inst.SCcmpReg(lhs: fxr, rhs: nxr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.SCcmpReg(lhs: fyr, rhs: zr, nzcv: 8, cond: Cond.Mi),
+        Arm64Inst.SCcmpReg(lhs: fyr, rhs: nyr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.SCcmpReg(lhs: fzr, rhs: zr, nzcv: 8, cond: Cond.Mi),
+        Arm64Inst.SCcmpReg(lhs: fzr, rhs: nzr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.Cset(dst: dreg, cond: Cond.Mi),
+      ]
+      List.flatten([lfx, lfy, lfz, lz, lnx, lny, lnz, body, store_gpr(layout, dst_loc, dreg)])
+    }
+    Op.I64ToF32(a) -> {
+      (areg, load_a) = load_gpr(layout, lookup_loc(alloc, a), SCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.SScvtfReg(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.F32ToI64(a) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.SFcvtzsReg(dst: dreg, src: areg)], store_gpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.F64ToF32(a) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.FCvtSFromD(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.F32ToF64(a) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.FCvtDFromS(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    # NEON 128-bit SIMD lowering
+    Op.VLoad(base:, offset:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      dreg = dest_vreg(dst_loc)
+      List.flatten(
+        [
+          load_b,
+          [Arm64Inst.VLdrOffset(dst: dreg, base: breg, offset:)],
+          store_vreg(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.VStore(base:, offset:, val:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (vreg, load_v) = load_vreg(layout, lookup_loc(alloc, val), FSCRATCH_A)
+      List.flatten([load_b, load_v, [Arm64Inst.VStrOffset(src: vreg, base: breg, offset:)]])
+    }
+    Op.VStore3(base:, offset:, vx:, vy:, vz:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (addr_reg, addr_setup) = if offset == 0 {
+        (breg, [])
+      } else {
+        (SCRATCH_A, [Arm64Inst.AddImm(dst: SCRATCH_A, src: breg, imm12: offset)])
+      }
+      lx = lookup_loc(alloc, vx)
+      ly = lookup_loc(alloc, vy)
+      lz = lookup_loc(alloc, vz)
+      (lx, ly, lz) match {
+        (Location.VReg(rx), Location.VReg(ry), Location.VReg(rz)) -> {
+          if ry == rx + 1 && rz == rx + 2 {
+            # Zero-copy 1-instruction ST3.2D!
+            List.flatten([load_b, addr_setup, [Arm64Inst.VSt32d(reg0: rx, base: addr_reg)]])
+          } else {
+            mv_x = emit_single_move(layout, Location.VReg(FSCRATCH_A), lx)
+            mv_y = emit_single_move(layout, Location.VReg(FSCRATCH_B), ly)
+            mv_z = emit_single_move(layout, Location.VReg(FSCRATCH_C), lz)
+            List.flatten(
+              [
+                load_b,
+                addr_setup,
+                mv_x,
+                mv_y,
+                mv_z,
+                [Arm64Inst.VSt32d(reg0: FSCRATCH_A, base: addr_reg)],
+              ],
+            )
+          }
+        }
+        _ -> {
+          mv_x = emit_single_move(layout, Location.VReg(FSCRATCH_A), lx)
+          mv_y = emit_single_move(layout, Location.VReg(FSCRATCH_B), ly)
+          mv_z = emit_single_move(layout, Location.VReg(FSCRATCH_C), lz)
+          List.flatten(
+            [
+              load_b,
+              addr_setup,
+              mv_x,
+              mv_y,
+              mv_z,
+              [Arm64Inst.VSt32d(reg0: FSCRATCH_A, base: addr_reg)],
+            ],
+          )
+        }
+      }
+    }
+    Op.VSplat(a) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_vreg(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.VDup2d(dst: dreg, src: areg)], store_vreg(layout, dst_loc, dreg)],
+      )
+    }
+    Op.VPack(a, b) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      (breg, load_b) = load_fpr(layout, lookup_loc(alloc, b), FSCRATCH_B)
+      dreg = dest_vreg(dst_loc)
+      List.flatten(
+        [
+          load_a,
+          load_b,
+          [Arm64Inst.VZip12d(dst: dreg, lhs: areg, rhs: breg)],
+          store_vreg(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.VLo(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      mv = if dreg == areg { [] } else { [Arm64Inst.FMovReg(dst: dreg, src: areg)] }
+      List.flatten([load_a, mv, store_fpr(layout, dst_loc, dreg)])
+    }
+    Op.VHi(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.VExtHi(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.VAdd(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFAdd2d(dst: d, lhs: l, rhs: r),
+    )
+    Op.VSub(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFSub2d(dst: d, lhs: l, rhs: r),
+    )
+    Op.VMul(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFMul2d(dst: d, lhs: l, rhs: r),
+    )
+    Op.VDiv(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFDiv2d(dst: d, lhs: l, rhs: r),
+    )
+    Op.VFloor(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_vreg(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.VFrintm2d(dst: dreg, src: areg)], store_vreg(layout, dst_loc, dreg)],
+      )
+    }
+    Op.VMin(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFMin2d(dst: d, lhs: l, rhs: r),
+    )
+    Op.VFma(acc:, lhs:, rhs:) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, acc), FSCRATCH_C)
+      (lreg, load_l) = load_vreg(layout, lookup_loc(alloc, lhs), FSCRATCH_A)
+      (rreg, load_r) = load_vreg(layout, lookup_loc(alloc, rhs), FSCRATCH_B)
+      dreg = dest_vreg(dst_loc)
+      body = if dreg == areg {
+        [Arm64Inst.VFMla2d(dst: dreg, lhs: lreg, rhs: rreg)]
+      } else if dreg != lreg && dreg != rreg {
+        [
+          Arm64Inst.VMovReg(dst: dreg, src: areg),
+          Arm64Inst.VFMla2d(dst: dreg, lhs: lreg, rhs: rreg),
+        ]
+      } else {
+        prep = if areg == FSCRATCH_C { [] } else { [Arm64Inst.VMovReg(dst: FSCRATCH_C, src: areg)] }
+        List.append(
+          prep,
+          [
+            Arm64Inst.VFMla2d(dst: FSCRATCH_C, lhs: lreg, rhs: rreg),
+            Arm64Inst.VMovReg(dst: dreg, src: FSCRATCH_C),
+          ],
+        )
+      }
+      List.flatten([load_a, load_l, load_r, body, store_vreg(layout, dst_loc, dreg)])
+    }
+    Op.VHAdd(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.VFAddp2d(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.VCmge(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFCmge2d(dst: d, lhs: l, rhs: r),
+    )
+    Op.VSubI64(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VSubI642d(dst: d, lhs: l, rhs: r),
+    )
+    Op.VAddI64(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VAddI642d(dst: d, lhs: l, rhs: r),
+    )
+    Op.VHAddI64(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [
+          load_a,
+          [
+            Arm64Inst.VAddpI642d(dst: FSCRATCH_A, src: areg),
+            Arm64Inst.FMovToGpr(dst: dreg, src: FSCRATCH_A),
+          ],
+          store_gpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    # NEON 4S (4 x f32 / 4 x i32) lowering
+    Op.V4Load(base:, offset:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      dreg = dest_vreg(dst_loc)
+      List.flatten(
+        [
+          load_b,
+          [Arm64Inst.VLdrOffset(dst: dreg, base: breg, offset:)],
+          store_vreg(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.V4Store(base:, offset:, val:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (vreg, load_v) = load_vreg(layout, lookup_loc(alloc, val), FSCRATCH_A)
+      List.flatten([load_b, load_v, [Arm64Inst.VStrOffset(src: vreg, base: breg, offset:)]])
+    }
+    Op.V4Load4Lane(base:, offset:, lane:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (addr_reg, addr_setup) = if offset == 0 {
+        (breg, [])
+      } else {
+        (SCRATCH_A, [Arm64Inst.AddImm(dst: SCRATCH_A, src: breg, imm12: offset)])
+      }
+      List.flatten(
+        [
+          load_b,
+          addr_setup,
+          [Arm64Inst.VLd44s(reg0: FSCRATCH_0, base: addr_reg)],
+          emit_single_move(layout, dst_loc, Location.VReg(FSCRATCH_0 + lane)),
+        ],
+      )
+    }
+    Op.V4Store4(base:, offset:, vx:, vy:, vz:, vw:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (addr_reg, addr_setup) = if offset == 0 {
+        (breg, [])
+      } else {
+        (SCRATCH_A, [Arm64Inst.AddImm(dst: SCRATCH_A, src: breg, imm12: offset)])
+      }
+      lx = lookup_loc(alloc, vx)
+      ly = lookup_loc(alloc, vy)
+      lz = lookup_loc(alloc, vz)
+      lw = lookup_loc(alloc, vw)
+      (lx, ly, lz, lw) match {
+        (Location.VReg(rx), Location.VReg(ry), Location.VReg(rz), Location.VReg(rw)) -> {
+          if ry == rx + 1 && rz == rx + 2 && rw == rx + 3 {
+            List.flatten([load_b, addr_setup, [Arm64Inst.VSt44s(reg0: rx, base: addr_reg)]])
+          } else {
+            mv_x = emit_single_move(layout, Location.VReg(FSCRATCH_0), lx)
+            mv_y = emit_single_move(layout, Location.VReg(FSCRATCH_A), ly)
+            mv_z = emit_single_move(layout, Location.VReg(FSCRATCH_B), lz)
+            mv_w = emit_single_move(layout, Location.VReg(FSCRATCH_C), lw)
+            List.flatten(
+              [
+                load_b,
+                addr_setup,
+                mv_x,
+                mv_y,
+                mv_z,
+                mv_w,
+                [Arm64Inst.VSt44s(reg0: FSCRATCH_0, base: addr_reg)],
+              ],
+            )
+          }
+        }
+        _ -> {
+          mv_x = emit_single_move(layout, Location.VReg(FSCRATCH_0), lx)
+          mv_y = emit_single_move(layout, Location.VReg(FSCRATCH_A), ly)
+          mv_z = emit_single_move(layout, Location.VReg(FSCRATCH_B), lz)
+          mv_w = emit_single_move(layout, Location.VReg(FSCRATCH_C), lw)
+          List.flatten(
+            [
+              load_b,
+              addr_setup,
+              mv_x,
+              mv_y,
+              mv_z,
+              mv_w,
+              [Arm64Inst.VSt44s(reg0: FSCRATCH_0, base: addr_reg)],
+            ],
+          )
+        }
+      }
+    }
+    Op.V4Splat(a) -> {
+      (areg, load_a) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_vreg(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.VDup4s(dst: dreg, src: areg)], store_vreg(layout, dst_loc, dreg)],
+      )
+    }
+    Op.V4Add(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFAdd4s(dst: d, lhs: l, rhs: r),
+    )
+    Op.V4Sub(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFSub4s(dst: d, lhs: l, rhs: r),
+    )
+    Op.V4Mul(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFMul4s(dst: d, lhs: l, rhs: r),
+    )
+    Op.V4Div(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFDiv4s(dst: d, lhs: l, rhs: r),
+    )
+    Op.V4Floor(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_vreg(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.VFrintm4s(dst: dreg, src: areg)], store_vreg(layout, dst_loc, dreg)],
+      )
+    }
+    Op.V4Min(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFMin4s(dst: d, lhs: l, rhs: r),
+    )
+    Op.V4Fma(acc:, lhs:, rhs:) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, acc), FSCRATCH_C)
+      (lreg, load_l) = load_vreg(layout, lookup_loc(alloc, lhs), FSCRATCH_A)
+      (rreg, load_r) = load_vreg(layout, lookup_loc(alloc, rhs), FSCRATCH_B)
+      dreg = dest_vreg(dst_loc)
+      body = if dreg == areg {
+        [Arm64Inst.VFMla4s(dst: dreg, lhs: lreg, rhs: rreg)]
+      } else if dreg != lreg && dreg != rreg {
+        [
+          Arm64Inst.VMovReg(dst: dreg, src: areg),
+          Arm64Inst.VFMla4s(dst: dreg, lhs: lreg, rhs: rreg),
+        ]
+      } else {
+        prep = if areg == FSCRATCH_C { [] } else { [Arm64Inst.VMovReg(dst: FSCRATCH_C, src: areg)] }
+        List.append(
+          prep,
+          [
+            Arm64Inst.VFMla4s(dst: FSCRATCH_C, lhs: lreg, rhs: rreg),
+            Arm64Inst.VMovReg(dst: dreg, src: FSCRATCH_C),
+          ],
+        )
+      }
+      List.flatten([load_a, load_l, load_r, body, store_vreg(layout, dst_loc, dreg)])
+    }
+    Op.V4HMin(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.VFMinv4s(dst: dreg, src: areg)], store_fpr(layout, dst_loc, dreg)],
+      )
+    }
+    Op.V4HAdd(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [
+          load_a,
+          [
+            Arm64Inst.VFAddp4s(dst: FSCRATCH_A, lhs: areg, rhs: areg),
+            Arm64Inst.VFAddp4s(dst: dreg, lhs: FSCRATCH_A, rhs: FSCRATCH_A),
+          ],
+          store_fpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.V4Cmge(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VFCmge4s(dst: d, lhs: l, rhs: r),
+    )
+    Op.V4And(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VAnd16b(dst: d, lhs: l, rhs: r),
+    )
+    Op.V4SubI32(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VSubI324s(dst: d, lhs: l, rhs: r),
+    )
+    Op.V4AddI32(a, b) -> emit_vbinop(
+      layout,
+      alloc,
+      inst.dst,
+      a,
+      b,
+      |d, l, r| Arm64Inst.VAddI324s(dst: d, lhs: l, rhs: r),
+    )
+    Op.V4HAddI32(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [
+          load_a,
+          [
+            Arm64Inst.VAddv4s(dst: FSCRATCH_A, src: areg),
+            Arm64Inst.SMovToW(dst: dreg, src: FSCRATCH_A),
+          ],
+          store_gpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.V4ToI32(a) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_vreg(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.VFCvtzs4s(dst: dreg, src: areg)], store_vreg(layout, dst_loc, dreg)],
+      )
+    }
+    Op.V4LaneI32(a, lane) -> {
+      (areg, load_a) = load_vreg(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [load_a, [Arm64Inst.VUmovS(dst: dreg, src: areg, lane:)], store_gpr(layout, dst_loc, dreg)],
+      )
+    }
+    # Memory & prefetch operations
+    Op.LoadI64(base:, offset:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [
+          load_b,
+          [Arm64Inst.LdrOffset(dst: dreg, base: breg, offset:)],
+          store_gpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.StoreI64(base:, offset:, val:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (vreg, load_v) = load_gpr(layout, lookup_loc(alloc, val), SCRATCH_B)
+      List.flatten([load_b, load_v, [Arm64Inst.StrOffset(src: vreg, base: breg, offset:)]])
+    }
+    Op.LoadI32(base:, offset:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [
+          load_b,
+          [Arm64Inst.WLdrOffset(dst: dreg, base: breg, offset:)],
+          store_gpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.StoreI32(base:, offset:, val:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (vreg, load_v) = load_gpr(layout, lookup_loc(alloc, val), SCRATCH_B)
+      List.flatten([load_b, load_v, [Arm64Inst.WStrOffset(src: vreg, base: breg, offset:)]])
+    }
+    Op.LoadF64(base:, offset:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [
+          load_b,
+          [Arm64Inst.FLdrOffset(dst: dreg, base: breg, offset:)],
+          store_fpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.StoreF64(base:, offset:, val:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (vreg, load_v) = load_fpr(layout, lookup_loc(alloc, val), FSCRATCH_A)
+      List.flatten([load_b, load_v, [Arm64Inst.FStrOffset(src: vreg, base: breg, offset:)]])
+    }
+    Op.LoadF32(base:, offset:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [
+          load_b,
+          [Arm64Inst.SLdrOffset(dst: dreg, base: breg, offset:)],
+          store_fpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.StoreF32(base:, offset:, val:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (vreg, load_v) = load_fpr(layout, lookup_loc(alloc, val), FSCRATCH_A)
+      List.flatten([load_b, load_v, [Arm64Inst.SStrOffset(src: vreg, base: breg, offset:)]])
+    }
+    Op.LoadI64Idx(base:, idx:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (ireg, load_i) = load_gpr(layout, lookup_loc(alloc, idx), SCRATCH_B)
+      dreg = dest_gpr(dst_loc)
+      List.flatten(
+        [
+          load_b,
+          load_i,
+          [Arm64Inst.LdrIdx(dst: dreg, base: breg, idx: ireg)],
+          store_gpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.StoreI64Idx(base:, idx:, val:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (ireg, load_i) = load_gpr(layout, lookup_loc(alloc, idx), SCRATCH_B)
+      (vreg, load_v) = load_gpr(layout, lookup_loc(alloc, val), 0)
+      List.flatten([load_b, load_i, load_v, [Arm64Inst.StrIdx(src: vreg, base: breg, idx: ireg)]])
+    }
+    Op.LoadF64Idx(base:, idx:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (ireg, load_i) = load_gpr(layout, lookup_loc(alloc, idx), SCRATCH_B)
+      dreg = dest_fpr(dst_loc)
+      List.flatten(
+        [
+          load_b,
+          load_i,
+          [Arm64Inst.FLdrIdx(dst: dreg, base: breg, idx: ireg)],
+          store_fpr(layout, dst_loc, dreg),
+        ],
+      )
+    }
+    Op.StoreF64Idx(base:, idx:, val:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      (ireg, load_i) = load_gpr(layout, lookup_loc(alloc, idx), SCRATCH_B)
+      (vreg, load_v) = load_fpr(layout, lookup_loc(alloc, val), FSCRATCH_A)
+      List.flatten([load_b, load_i, load_v, [Arm64Inst.FStrIdx(src: vreg, base: breg, idx: ireg)]])
+    }
+    Op.PrefetchRead(base:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      List.append(load_b, [Arm64Inst.PrfmPldl1(base: breg)])
+    }
+    Op.PrefetchWrite(base:) -> {
+      (breg, load_b) = load_gpr(layout, lookup_loc(alloc, base), SCRATCH_A)
+      List.append(load_b, [Arm64Inst.PrfmPstl1(base: breg)])
+    }
+    Op.Call(callee:, args:) -> {
+      arg_moves = build_aapcs_arg_moves(alloc, args)
+      setup = emit_parallel_moves(layout, arg_moves)
+      call_inst = [Arm64Inst.Bl(symbol: "_#{callee}")]
+      ret_src = inst.ty match {
+        Ty.Int     -> Location.Reg(0)
+        Ty.Float   -> Location.FReg(0)
+        Ty.Float32 -> Location.FReg(0)
+        Ty.Vec2    -> Location.VReg(0)
+        Ty.Vec4    -> Location.VReg(0)
+      }
+      save_ret = emit_single_move(layout, dst_loc, ret_src)
+      List.flatten([setup, call_inst, save_ret])
+    }
+  }
+}
+
+# Count total uses of every SSA value in a function so fusion passes stay 100% sound.
+fn count_uses(func: Func) -> Map[Int, Int] {
+  bump = |m: Map[Int, Int], v: Int| {
+    n = Map.get(m, v) |> Option.or(0)
+    Map.insert(m, v, n + 1)
+  }
+  List.fold(func.blocks, Map.empty(), |m, block| {
+    m1 = List.fold(block.insts, m, |acc, inst| List.fold(Ir.op_uses(inst.op), acc, bump))
+    List.fold(Ir.term_uses(block.term), m1, bump)
+  })
+}
+
+fn is_single_use(use_counts: Map[Int, Int], v: Int) -> Bool {
+  (Map.get(use_counts, v) |> Option.or(0)) == 1
+}
+
+# Lower a block's instruction stream with automatic 9-inst AoS -> 1-inst LD3.2D fusion.
+fn lower_inst_stream(
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  use_counts: Map[Int, Int],
+  insts: List[Inst],
+  acc_rev: List[List[Arm64Inst]],
+) -> List[Arm64Inst] {
+  insts match {
+    [] -> List.flatten(List.reverse(acc_rev))
+    [
+      Inst(dst: t0, ty: _, op: Op.LoadF64(base: p0, offset: o0)),
+      Inst(dst: t1, ty: _, op: Op.LoadF64(base: p1, offset: o1)),
+      Inst(dst: vx, ty: _, op: Op.VPack(a0, b0)),
+      Inst(dst: t2, ty: _, op: Op.LoadF64(base: p2, offset: o2)),
+      Inst(dst: t3, ty: _, op: Op.LoadF64(base: p3, offset: o3)),
+      Inst(dst: vy, ty: _, op: Op.VPack(a1, b1)),
+      Inst(dst: t4, ty: _, op: Op.LoadF64(base: p4, offset: o4)),
+      Inst(dst: t5, ty: _, op: Op.LoadF64(base: p5, offset: o5)),
+      Inst(dst: vz, ty: _, op: Op.VPack(a2, b2)),
+      ..rest,
+    ] -> {
+      matched = p0 == p1
+        && p0 == p2
+        && p0 == p3
+        && p0 == p4
+        && p0 == p5
+        && o1 == o0 + 24
+        && o2 == o0 + 8
+        && o3 == o0 + 32
+        && o4 == o0 + 16
+        && o5 == o0 + 40
+        && a0 == t0
+        && b0 == t1
+        && a1 == t2
+        && b1 == t3
+        && a2 == t4
+        && b2 == t5
+        && is_single_use(use_counts, t0)
+        && is_single_use(use_counts, t1)
+        && is_single_use(use_counts, t2)
+        && is_single_use(use_counts, t3)
+        && is_single_use(use_counts, t4)
+        && is_single_use(use_counts, t5)
+      if matched {
+        (breg, load_b) = load_gpr(layout, lookup_loc(alloc, p0), SCRATCH_A)
+        (addr_reg, addr_setup) = if o0 == 0 {
+          (breg, [])
+        } else {
+          (SCRATCH_A, [Arm64Inst.AddImm(dst: SCRATCH_A, src: breg, imm12: o0)])
+        }
+        lx = lookup_loc(alloc, vx)
+        ly = lookup_loc(alloc, vy)
+        lz = lookup_loc(alloc, vz)
+        ld3_insts = (lx, ly, lz) match {
+          (Location.VReg(rx), Location.VReg(ry), Location.VReg(rz)) -> {
+            if ry == rx + 1 && rz == rx + 2 {
+              # Zero-copy 1-instruction LD3.2D directly into {vx, vy, vz}!
+              List.flatten([load_b, addr_setup, [Arm64Inst.VLd32d(reg0: rx, base: addr_reg)]])
+            } else {
+              mv_x = emit_single_move(layout, lx, Location.VReg(FSCRATCH_A))
+              mv_y = emit_single_move(layout, ly, Location.VReg(FSCRATCH_B))
+              mv_z = emit_single_move(layout, lz, Location.VReg(FSCRATCH_C))
+              List.flatten(
+                [
+                  load_b,
+                  addr_setup,
+                  [Arm64Inst.VLd32d(reg0: FSCRATCH_A, base: addr_reg)],
+                  mv_x,
+                  mv_y,
+                  mv_z,
+                ],
+              )
+            }
+          }
+          _ -> {
+            mv_x = emit_single_move(layout, lx, Location.VReg(FSCRATCH_A))
+            mv_y = emit_single_move(layout, ly, Location.VReg(FSCRATCH_B))
+            mv_z = emit_single_move(layout, lz, Location.VReg(FSCRATCH_C))
+            List.flatten(
+              [
+                load_b,
+                addr_setup,
+                [Arm64Inst.VLd32d(reg0: FSCRATCH_A, base: addr_reg)],
+                mv_x,
+                mv_y,
+                mv_z,
+              ],
+            )
+          }
+        }
+        lower_inst_stream(layout, alloc, use_counts, rest, [ld3_insts, ..acc_rev])
+      } else {
+        head = Inst(dst: t0, ty: Ty.Float, op: Op.LoadF64(base: p0, offset: o0))
+        tail = List.tail(insts)
+        lower_inst_stream(
+          layout,
+          alloc,
+          use_counts,
+          tail,
+          [lower_inst(layout, alloc, head), ..acc_rev],
+        )
+      }
+    }
+    [
+      Inst(dst: vx, ty: _, op: Op.V4Load4Lane(base: p0, offset: o0, lane: 0)),
+      Inst(dst: vy, ty: _, op: Op.V4Load4Lane(base: p1, offset: o1, lane: 1)),
+      Inst(dst: vz, ty: _, op: Op.V4Load4Lane(base: p2, offset: o2, lane: 2)),
+      Inst(dst: vw, ty: _, op: Op.V4Load4Lane(base: p3, offset: o3, lane: 3)),
+      ..rest,
+    ] -> {
+      if p0 == p1 && p0 == p2 && p0 == p3 && o0 == o1 && o0 == o2 && o0 == o3 {
+        (breg, load_b) = load_gpr(layout, lookup_loc(alloc, p0), SCRATCH_A)
+        (addr_reg, addr_setup) = if o0 == 0 {
+          (breg, [])
+        } else {
+          (SCRATCH_A, [Arm64Inst.AddImm(dst: SCRATCH_A, src: breg, imm12: o0)])
+        }
+        lx = lookup_loc(alloc, vx)
+        ly = lookup_loc(alloc, vy)
+        lz = lookup_loc(alloc, vz)
+        lw = lookup_loc(alloc, vw)
+        ld4_insts = (lx, ly, lz, lw) match {
+          (Location.VReg(rx), Location.VReg(ry), Location.VReg(rz), Location.VReg(rw)) -> {
+            if ry == rx + 1 && rz == rx + 2 && rw == rx + 3 {
+              List.flatten([load_b, addr_setup, [Arm64Inst.VLd44s(reg0: rx, base: addr_reg)]])
+            } else {
+              mv_x = emit_single_move(layout, lx, Location.VReg(FSCRATCH_0))
+              mv_y = emit_single_move(layout, ly, Location.VReg(FSCRATCH_A))
+              mv_z = emit_single_move(layout, lz, Location.VReg(FSCRATCH_B))
+              mv_w = emit_single_move(layout, lw, Location.VReg(FSCRATCH_C))
+              List.flatten(
+                [
+                  load_b,
+                  addr_setup,
+                  [Arm64Inst.VLd44s(reg0: FSCRATCH_0, base: addr_reg)],
+                  mv_x,
+                  mv_y,
+                  mv_z,
+                  mv_w,
+                ],
+              )
+            }
+          }
+          _ -> {
+            mv_x = emit_single_move(layout, lx, Location.VReg(FSCRATCH_0))
+            mv_y = emit_single_move(layout, ly, Location.VReg(FSCRATCH_A))
+            mv_z = emit_single_move(layout, lz, Location.VReg(FSCRATCH_B))
+            mv_w = emit_single_move(layout, lw, Location.VReg(FSCRATCH_C))
+            List.flatten(
+              [
+                load_b,
+                addr_setup,
+                [Arm64Inst.VLd44s(reg0: FSCRATCH_0, base: addr_reg)],
+                mv_x,
+                mv_y,
+                mv_z,
+                mv_w,
+              ],
+            )
+          }
+        }
+        lower_inst_stream(layout, alloc, use_counts, rest, [ld4_insts, ..acc_rev])
+      } else {
+        head = Inst(dst: vx, ty: Ty.Vec4, op: Op.V4Load4Lane(base: p0, offset: o0, lane: 0))
+        tail = List.tail(insts)
+        lower_inst_stream(
+          layout,
+          alloc,
+          use_counts,
+          tail,
+          [lower_inst(layout, alloc, head), ..acc_rev],
+        )
+      }
+    }
+    [Inst(dst: t, ty: _, op: Op.Mul(a, b)), Inst(dst: d, ty: _, op: Op.Add(x, y)), ..rest] -> {
+      if is_single_use(use_counts, t) && (x == t || y == t) {
+        acc_v = if x == t { y } else { x }
+        (areg, load_a) = load_gpr(layout, lookup_loc(alloc, a), SCRATCH_A)
+        (breg, load_b) = load_gpr(layout, lookup_loc(alloc, b), SCRATCH_B)
+        (creg, load_c) = load_gpr(layout, lookup_loc(alloc, acc_v), 0)
+        dst_loc = lookup_loc(alloc, d)
+        dreg = dest_gpr(dst_loc)
+        madd_insts = List.flatten(
+          [
+            load_a,
+            load_b,
+            load_c,
+            [Arm64Inst.MaddReg(dst: dreg, mul_lhs: areg, mul_rhs: breg, acc: creg)],
+            store_gpr(layout, dst_loc, dreg),
+          ],
+        )
+        lower_inst_stream(layout, alloc, use_counts, rest, [madd_insts, ..acc_rev])
+      } else {
+        head = Inst(dst: t, ty: Ty.Int, op: Op.Mul(a, b))
+        tail = List.tail(insts)
+        lower_inst_stream(
+          layout,
+          alloc,
+          use_counts,
+          tail,
+          [lower_inst(layout, alloc, head), ..acc_rev],
+        )
+      }
+    }
+    [head, ..rest] -> {
+      lower_inst_stream(
+        layout,
+        alloc,
+        use_counts,
+        rest,
+        [lower_inst(layout, alloc, head), ..acc_rev],
+      )
+    }
+  }
+}
+
+fn block_label(func_name: String, block_id: Int) -> String {
+  "L_#{func_name}_b#{Int.to_string(block_id)}"
+}
+
+fn emit_edge_moves(
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  block_map: Map[Int, Block],
+  target_id: Int,
+  args: List[Int],
+) -> List[Arm64Inst] {
+  target_params = Map.get(block_map, target_id) match {
+    None    -> []
+    Some(b) -> b.params
+  }
+  moves = List.map(List.zip(target_params, args), |pair| {
+    (param, arg_v) = pair
+    Move(dst: lookup_loc(alloc, param.id), src: lookup_loc(alloc, arg_v))
+  })
+  emit_parallel_moves(layout, moves)
+}
+
+fn emit_prologue(layout: FrameLayout) -> List[Arm64Inst] {
+  alloc_sp = if layout.frame_size <= 4095 {
+    [Arm64Inst.SubImm(dst: SP_REG, src: SP_REG, imm12: layout.frame_size)]
+  } else {
+    List.append(
+      emit_load_imm64(SCRATCH_A, Int64.from_int(layout.frame_size)),
+      [Arm64Inst.SubReg(dst: SP_REG, lhs: SP_REG, rhs: SCRATCH_A)],
+    )
+  }
+  save_fp_lr = [
+    Arm64Inst.StpOffset(reg1: FP_REG, reg2: LR_REG, base: SP_REG, offset: 0),
+    Arm64Inst.MovReg(dst: FP_REG, src: SP_REG),
+  ]
+  save_gprs = List.map(List.enumerate(layout.callee_gprs), |pair| {
+    (idx, reg) = pair
+    Arm64Inst.StrOffset(src: reg, base: FP_REG, offset: layout.callee_gpr_base + idx * 8)
+  })
+  save_fprs = List.map(List.enumerate(layout.callee_fprs), |pair| {
+    (idx, reg) = pair
+    Arm64Inst.VStrOffset(src: reg, base: FP_REG, offset: layout.callee_fpr_base + idx * 16)
+  })
+  List.flatten([alloc_sp, save_fp_lr, save_gprs, save_fprs])
+}
+
+fn emit_epilogue(layout: FrameLayout) -> List[Arm64Inst] {
+  restore_fprs = List.map(List.enumerate(layout.callee_fprs), |pair| {
+    (idx, reg) = pair
+    Arm64Inst.VLdrOffset(dst: reg, base: FP_REG, offset: layout.callee_fpr_base + idx * 16)
+  })
+  restore_gprs = List.map(List.enumerate(layout.callee_gprs), |pair| {
+    (idx, reg) = pair
+    Arm64Inst.LdrOffset(dst: reg, base: FP_REG, offset: layout.callee_gpr_base + idx * 8)
+  })
+  restore_fp_lr = [Arm64Inst.LdpOffset(reg1: FP_REG, reg2: LR_REG, base: SP_REG, offset: 0)]
+  free_sp = if layout.frame_size <= 4095 {
+    [Arm64Inst.AddImm(dst: SP_REG, src: SP_REG, imm12: layout.frame_size)]
+  } else {
+    List.append(
+      emit_load_imm64(SCRATCH_A, Int64.from_int(layout.frame_size)),
+      [Arm64Inst.AddReg(dst: SP_REG, lhs: SP_REG, rhs: SCRATCH_A)],
+    )
+  }
+  List.flatten([restore_fprs, restore_gprs, restore_fp_lr, free_sp, [Arm64Inst.Ret]])
+}
+
+fn cmp_op_info(op: Op) -> Option[(Bool, Int, Int, Cond)] {
+  # Returns Some((is_float, lhs, rhs, true_cond))
+  op match {
+    Op.Eq(a, b)  -> Some((False, a, b, Cond.Eq))
+    Op.Ne(a, b)  -> Some((False, a, b, Cond.Ne))
+    Op.Lt(a, b)  -> Some((False, a, b, Cond.Lt))
+    Op.Le(a, b)  -> Some((False, a, b, Cond.Le))
+    Op.Gt(a, b)  -> Some((False, a, b, Cond.Gt))
+    Op.Ge(a, b)  -> Some((False, a, b, Cond.Ge))
+    Op.FLt(a, b) -> Some((True, a, b, Cond.Mi))
+    Op.FLe(a, b) -> Some((True, a, b, Cond.Ls))
+    Op.FGt(a, b) -> Some((True, a, b, Cond.Gt))
+    Op.FGe(a, b) -> Some((True, a, b, Cond.Ge))
+    _            -> None
+  }
+}
+
+fn split_last[A](xs: List[A]) -> Option[(List[A], A)] {
+  rev = List.reverse(xs)
+  rev match {
+    []                 -> None
+    [last, ..init_rev] -> Some((List.reverse(init_rev), last))
+  }
+}
+
+fn lower_term(
+  func_name: String,
+  ret_ty: Ty,
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  block_map: Map[Int, Block],
+  block_id: Int,
+  term: Term,
+) -> List[Arm64Inst] {
+  term match {
+    Term.Jump(target:, args:) -> {
+      edge_insts = emit_edge_moves(layout, alloc, block_map, target, args)
+      List.append(edge_insts, [Arm64Inst.Branch(label: block_label(func_name, target))])
+    }
+    Term.Branch(cond:, then_target:, then_args:, else_target:, else_args:) -> {
+      (creg, load_c) = load_gpr(layout, lookup_loc(alloc, cond), SCRATCH_A)
+      then_moves = emit_edge_moves(layout, alloc, block_map, then_target, then_args)
+      else_moves = emit_edge_moves(layout, alloc, block_map, else_target, else_args)
+      else_edge_lbl = "L_#{func_name}_b#{Int.to_string(block_id)}_else"
+      List.flatten(
+        [
+          load_c,
+          [Arm64Inst.Cbz(reg: creg, label: else_edge_lbl)],
+          then_moves,
+          [Arm64Inst.Branch(label: block_label(func_name, then_target))],
+          [Arm64Inst.Label(else_edge_lbl)],
+          else_moves,
+          [Arm64Inst.Branch(label: block_label(func_name, else_target))],
+        ],
+      )
+    }
+    Term.Ret(v) -> {
+      ret_dst = ret_ty match {
+        Ty.Int     -> Location.Reg(0)
+        Ty.Float   -> Location.FReg(0)
+        Ty.Float32 -> Location.FReg(0)
+        Ty.Vec2    -> Location.VReg(0)
+        Ty.Vec4    -> Location.VReg(0)
+      }
+      move_ret = emit_single_move(layout, ret_dst, lookup_loc(alloc, v))
+      List.append(move_ret, emit_epilogue(layout))
+    }
+    Term.Ret2(a, b) -> {
+      moves = [
+        Move(dst: Location.Reg(0), src: lookup_loc(alloc, a)),
+        Move(dst: Location.Reg(1), src: lookup_loc(alloc, b)),
+      ]
+      List.append(emit_parallel_moves(layout, moves), emit_epilogue(layout))
+    }
+  }
+}
+
+fn emit_fused_cmp(
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  op: Op,
+) -> Option[(List[Arm64Inst], Cond)] {
+  op match {
+    Op.InBox3(x:, y:, z:, lo:, hi:) -> {
+      (xr, lx) = load_fpr(layout, lookup_loc(alloc, x), FSCRATCH_A)
+      (yr, ly) = load_fpr(layout, lookup_loc(alloc, y), FSCRATCH_B)
+      (zr, lz) = load_fpr(layout, lookup_loc(alloc, z), FSCRATCH_C)
+      (lor, llo) = load_fpr(layout, lookup_loc(alloc, lo), 0)
+      (hir, lhi) = load_fpr(layout, lookup_loc(alloc, hi), 1)
+      body = [
+        Arm64Inst.FCmpReg(lhs: xr, rhs: lor),
+        Arm64Inst.FCcmpReg(lhs: xr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.FCcmpReg(lhs: yr, rhs: lor, nzcv: 8, cond: Cond.Ls),
+        Arm64Inst.FCcmpReg(lhs: yr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.FCcmpReg(lhs: zr, rhs: lor, nzcv: 8, cond: Cond.Ls),
+        Arm64Inst.FCcmpReg(lhs: zr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+      ]
+      Some((List.flatten([lx, ly, lz, llo, lhi, body]), Cond.Ls))
+    }
+    Op.InGrid3(fx:, fy:, fz:, zero:, nx:, ny:, nz:) -> {
+      (fxr, lfx) = load_fpr(layout, lookup_loc(alloc, fx), FSCRATCH_A)
+      (fyr, lfy) = load_fpr(layout, lookup_loc(alloc, fy), FSCRATCH_B)
+      (fzr, lfz) = load_fpr(layout, lookup_loc(alloc, fz), FSCRATCH_C)
+      (zr, lz) = load_fpr(layout, lookup_loc(alloc, zero), 0)
+      (nxr, lnx) = load_fpr(layout, lookup_loc(alloc, nx), 1)
+      (nyr, lny) = load_fpr(layout, lookup_loc(alloc, ny), 2)
+      (nzr, lnz) = load_fpr(layout, lookup_loc(alloc, nz), 3)
+      body = [
+        Arm64Inst.FCmpReg(lhs: fxr, rhs: zr),
+        Arm64Inst.FCcmpReg(lhs: fxr, rhs: nxr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.FCcmpReg(lhs: fyr, rhs: zr, nzcv: 8, cond: Cond.Mi),
+        Arm64Inst.FCcmpReg(lhs: fyr, rhs: nyr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.FCcmpReg(lhs: fzr, rhs: zr, nzcv: 8, cond: Cond.Mi),
+        Arm64Inst.FCcmpReg(lhs: fzr, rhs: nzr, nzcv: 0, cond: Cond.Ge),
+      ]
+      Some((List.flatten([lfx, lfy, lfz, lz, lnx, lny, lnz, body]), Cond.Mi))
+    }
+    Op.SInBox3(x:, y:, z:, lo:, hi:) -> {
+      (xr, lx) = load_fpr(layout, lookup_loc(alloc, x), FSCRATCH_A)
+      (yr, ly) = load_fpr(layout, lookup_loc(alloc, y), FSCRATCH_B)
+      (zr, lz) = load_fpr(layout, lookup_loc(alloc, z), FSCRATCH_C)
+      (lor, llo) = load_fpr(layout, lookup_loc(alloc, lo), 0)
+      (hir, lhi) = load_fpr(layout, lookup_loc(alloc, hi), 1)
+      body = [
+        Arm64Inst.SCmpReg(lhs: xr, rhs: lor),
+        Arm64Inst.SCcmpReg(lhs: xr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.SCcmpReg(lhs: yr, rhs: lor, nzcv: 8, cond: Cond.Ls),
+        Arm64Inst.SCcmpReg(lhs: yr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+        Arm64Inst.SCcmpReg(lhs: zr, rhs: lor, nzcv: 8, cond: Cond.Ls),
+        Arm64Inst.SCcmpReg(lhs: zr, rhs: hir, nzcv: 2, cond: Cond.Ge),
+      ]
+      Some((List.flatten([lx, ly, lz, llo, lhi, body]), Cond.Ls))
+    }
+    Op.SInGrid3(fx:, fy:, fz:, zero:, nx:, ny:, nz:) -> {
+      (fxr, lfx) = load_fpr(layout, lookup_loc(alloc, fx), FSCRATCH_A)
+      (fyr, lfy) = load_fpr(layout, lookup_loc(alloc, fy), FSCRATCH_B)
+      (fzr, lfz) = load_fpr(layout, lookup_loc(alloc, fz), FSCRATCH_C)
+      (zr, lz) = load_fpr(layout, lookup_loc(alloc, zero), 0)
+      (nxr, lnx) = load_fpr(layout, lookup_loc(alloc, nx), 1)
+      (nyr, lny) = load_fpr(layout, lookup_loc(alloc, ny), 2)
+      (nzr, lnz) = load_fpr(layout, lookup_loc(alloc, nz), 3)
+      body = [
+        Arm64Inst.SCmpReg(lhs: fxr, rhs: zr),
+        Arm64Inst.SCcmpReg(lhs: fxr, rhs: nxr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.SCcmpReg(lhs: fyr, rhs: zr, nzcv: 8, cond: Cond.Mi),
+        Arm64Inst.SCcmpReg(lhs: fyr, rhs: nyr, nzcv: 0, cond: Cond.Ge),
+        Arm64Inst.SCcmpReg(lhs: fzr, rhs: zr, nzcv: 8, cond: Cond.Mi),
+        Arm64Inst.SCcmpReg(lhs: fzr, rhs: nzr, nzcv: 0, cond: Cond.Ge),
+      ]
+      Some((List.flatten([lfx, lfy, lfz, lz, lnx, lny, lnz, body]), Cond.Mi))
+    }
+    Op.SLt(a, b) -> {
+      (lreg, load_l) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      (rreg, load_r) = load_fpr(layout, lookup_loc(alloc, b), FSCRATCH_B)
+      Some((List.flatten([load_l, load_r, [Arm64Inst.SCmpReg(lhs: lreg, rhs: rreg)]]), Cond.Mi))
+    }
+    Op.SLe(a, b) -> {
+      (lreg, load_l) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      (rreg, load_r) = load_fpr(layout, lookup_loc(alloc, b), FSCRATCH_B)
+      Some((List.flatten([load_l, load_r, [Arm64Inst.SCmpReg(lhs: lreg, rhs: rreg)]]), Cond.Ls))
+    }
+    Op.SGt(a, b) -> {
+      (lreg, load_l) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      (rreg, load_r) = load_fpr(layout, lookup_loc(alloc, b), FSCRATCH_B)
+      Some((List.flatten([load_l, load_r, [Arm64Inst.SCmpReg(lhs: lreg, rhs: rreg)]]), Cond.Gt))
+    }
+    Op.SGe(a, b) -> {
+      (lreg, load_l) = load_fpr(layout, lookup_loc(alloc, a), FSCRATCH_A)
+      (rreg, load_r) = load_fpr(layout, lookup_loc(alloc, b), FSCRATCH_B)
+      Some((List.flatten([load_l, load_r, [Arm64Inst.SCmpReg(lhs: lreg, rhs: rreg)]]), Cond.Ge))
+    }
+    _ -> {
+      cmp_op_info(op) match {
+        None -> None
+        Some((is_fp, lhs, rhs, true_cond)) -> {
+          insts = if is_fp {
+            (lreg, load_l) = load_fpr(layout, lookup_loc(alloc, lhs), FSCRATCH_A)
+            (rreg, load_r) = load_fpr(layout, lookup_loc(alloc, rhs), FSCRATCH_B)
+            List.flatten([load_l, load_r, [Arm64Inst.FCmpReg(lhs: lreg, rhs: rreg)]])
+          } else {
+            (lreg, load_l) = load_gpr(layout, lookup_loc(alloc, lhs), SCRATCH_A)
+            (rreg, load_r) = load_gpr(layout, lookup_loc(alloc, rhs), SCRATCH_B)
+            List.flatten([load_l, load_r, [Arm64Inst.CmpReg(lhs: lreg, rhs: rreg)]])
+          }
+          Some((insts, true_cond))
+        }
+      }
+    }
+  }
+}
+
+fn lower_block(
+  func: Func,
+  layout: FrameLayout,
+  alloc: RegAllocResult,
+  block_map: Map[Int, Block],
+  use_counts: Map[Int, Int],
+  block: Block,
+) -> List[Arm64Inst] {
+  lbl = [Arm64Inst.Label(block_label(func.name, block.id))]
+  fused_opt = (split_last(block.insts), block.term) match {
+    (
+      Some((init_insts, last_inst)),
+      Term.Branch(cond:, then_target:, then_args:, else_target:, else_args:),
+    ) -> {
+      if last_inst.dst == cond && is_single_use(use_counts, cond) {
+        emit_fused_cmp(layout, alloc, last_inst.op) match {
+          Some((cmp_insts, true_cond)) -> Some(
+            (init_insts, cmp_insts, true_cond, then_target, then_args, else_target, else_args),
+          )
+          None -> None
+        }
+      } else {
+        None
+      }
+    }
+    _ -> None
+  }
+  fused_opt match {
+    Some((init_insts, cmp_insts, true_cond, then_target, then_args, else_target, else_args)) -> {
+      body = lower_inst_stream(layout, alloc, use_counts, init_insts, [])
+      then_moves = emit_edge_moves(layout, alloc, block_map, then_target, then_args)
+      else_moves = emit_edge_moves(layout, alloc, block_map, else_target, else_args)
+      else_edge_lbl = "L_#{func.name}_b#{Int.to_string(block.id)}_else"
+      false_cond = Peephole.invert_cond(true_cond)
+      List.flatten(
+        [
+          lbl,
+          body,
+          cmp_insts,
+          [Arm64Inst.BCond(cond: false_cond, label: else_edge_lbl)],
+          then_moves,
+          [Arm64Inst.Branch(label: block_label(func.name, then_target))],
+          [Arm64Inst.Label(else_edge_lbl)],
+          else_moves,
+          [Arm64Inst.Branch(label: block_label(func.name, else_target))],
+        ],
+      )
+    }
+    None -> {
+      body = lower_inst_stream(layout, alloc, use_counts, block.insts, [])
+      term_insts = lower_term(
+        func.name,
+        func.ret_ty,
+        layout,
+        alloc,
+        block_map,
+        block.id,
+        block.term,
+      )
+      List.flatten([lbl, body, term_insts])
+    }
+  }
+}
+
+pub fn lower_func(func: Func, alloc: RegAllocResult) -> Arm64Func {
+  layout = compute_frame_layout(alloc)
+  block_map = List.fold(func.blocks, Map.empty(), |m, b| Map.insert(m, b.id, b))
+  use_counts = count_uses(func)
+  prologue = emit_prologue(layout)
+  entry_setup = emit_parallel_moves(layout, build_aapcs_param_moves(alloc, func.params))
+  blocks_insts = List.flat_map(
+    func.blocks,
+    |block| lower_block(func, layout, alloc, block_map, use_counts, block),
+  )
+  raw = Arm64Func(name: func.name, insts: List.flatten([prologue, entry_setup, blocks_insts]))
+  Peephole.optimize_func(raw)
+}
+
+pub fn compile_module_with_config(m: Module, config: AllocConfig) -> List[Arm64Func] {
+  List.map(m.funcs, |f| {
+    alloc = Regalloc.allocate_with_config(f, config)
+    lower_func(f, alloc)
+  })
+}
+
+pub fn compile_module(m: Module) -> List[Arm64Func] {
+  compile_module_with_config(m, Regalloc.default_arm64_config())
+}

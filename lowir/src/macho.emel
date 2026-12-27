@@ -1,0 +1,505 @@
+# Direct Darwin arm64 Mach-O 64-bit emitter in pure Emela:
+# 1. emit_object:     MH_OBJECT (.o) relocatable file linkable with Apple ld / clang
+# 2. emit_executable: MH_EXECUTE standalone arm64 binary with self-computed SHA-256
+#                     ad-hoc LC_CODE_SIGNATURE (NO assembler, NO linker, NO codesign!)
+
+import Encode.{EncodeError, EncodedFunc, EncodedModule, Reloc}
+import Sha256
+import Std.Bytes.{Bytes}
+import Std.Map.{Map}
+
+pub error MachoError(message: String) derive Eq, Show
+
+fn i64(n: Int) -> Int64 {
+  Int64.from_int(n)
+}
+
+fn byte_at(v: Int64, shift: Int) -> Int {
+  Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(v, by: shift), 0xFF))
+}
+
+fn push_u16_le(v: Int) -> List[Int] {
+  x = i64(v)
+  [byte_at(x, 0), byte_at(x, 8)]
+}
+
+fn push_u32_le(v: Int64) -> List[Int] {
+  [byte_at(v, 0), byte_at(v, 8), byte_at(v, 16), byte_at(v, 24)]
+}
+
+fn push_u64_le(v: Int64) -> List[Int] {
+  [
+    byte_at(v, 0),
+    byte_at(v, 8),
+    byte_at(v, 16),
+    byte_at(v, 24),
+    byte_at(v, 32),
+    byte_at(v, 40),
+    byte_at(v, 48),
+    byte_at(v, 56),
+  ]
+}
+
+fn push_u32_be(v: Int64) -> List[Int] {
+  [byte_at(v, 24), byte_at(v, 16), byte_at(v, 8), byte_at(v, 0)]
+}
+
+fn push_u64_be(v: Int64) -> List[Int] {
+  [
+    byte_at(v, 56),
+    byte_at(v, 48),
+    byte_at(v, 40),
+    byte_at(v, 32),
+    byte_at(v, 24),
+    byte_at(v, 16),
+    byte_at(v, 8),
+    byte_at(v, 0),
+  ]
+}
+
+fn zero_bytes(n: Int) -> List[Int] {
+  List.map(List.range(0, n), |_| 0)
+}
+
+fn fixed_string_n(s: String, width: Int) -> List[Int] {
+  raw = Bytes.to_list(Bytes.encode_utf8(s))
+  trimmed = List.take(raw, width)
+  pad_len = width - List.length(trimmed)
+  List.append(trimmed, zero_bytes(pad_len))
+}
+
+fn fixed_string_16(s: String) -> List[Int] {
+  fixed_string_n(s, 16)
+}
+
+type SymbolEntry(name: String, defined: Bool, value: Int)
+
+fn build_symbols(encoded: EncodedModule) -> (List[SymbolEntry], Map[String, Int]) {
+  (rev_syms, sym_idx_map, next_idx) = List.fold(encoded.funcs, ([], Map.empty(), 0), |state, ef| {
+    (syms, idx_map, idx) = state
+    entry = SymbolEntry(name: ef.symbol, defined: True, value: ef.offset)
+    ([entry, ..syms], Map.insert(idx_map, ef.symbol, idx), idx + 1)
+  })
+  (rev_syms2, sym_idx_map2, _) = List.fold(
+    encoded.relocs,
+    (rev_syms, sym_idx_map, next_idx),
+    |state, rel| {
+      (syms, idx_map, idx) = state
+      if Map.contains(idx_map, rel.symbol) {
+        state
+      } else {
+        entry = SymbolEntry(name: rel.symbol, defined: False, value: 0)
+        ([entry, ..syms], Map.insert(idx_map, rel.symbol, idx), idx + 1)
+      }
+    },
+  )
+  (List.reverse(rev_syms2), sym_idx_map2)
+}
+
+fn build_string_table(syms: List[SymbolEntry]) -> (List[Int], List[Int]) {
+  (rev_offsets, rev_chunks, _) = List.fold(syms, ([], [[0]], 1), |state, sym| {
+    (offs, chunks, cur_off) = state
+    name_bytes = List.append(Bytes.to_list(Bytes.encode_utf8(sym.name)), [0])
+    ([cur_off, ..offs], [name_bytes, ..chunks], cur_off + List.length(name_bytes))
+  })
+  (List.reverse(rev_offsets), List.flatten(List.reverse(rev_chunks)))
+}
+
+fn encode_nlist_64(strx: Int, sym: SymbolEntry) -> List[Int] {
+  n_type = if sym.defined { 0x0F } else { 0x01 }
+  n_sect = if sym.defined { 1 } else { 0 }
+  List.flatten(
+    [push_u32_le(i64(strx)), [n_type, n_sect], push_u16_le(0), push_u64_le(i64(sym.value))],
+  )
+}
+
+fn encode_reloc_branch26(rel: Reloc, sym_idx_map: Map[String, Int]) -> List[Int] fails MachoError {
+  sym_idx = Map.get(sym_idx_map, rel.symbol) match {
+    Some(i) -> i
+    None    -> fail MachoError(message: "missing symbol index for relocation `#{rel.symbol}`")
+  }
+  r_info = Int64.bit_or(0x2D00_0000, Int64.bit_and(i64(sym_idx), 0x00FF_FFFF))
+  List.append(push_u32_le(i64(rel.offset)), push_u32_le(r_info))
+}
+
+pub fn emit_object(encoded: EncodedModule) -> Bytes fails MachoError {
+  code_size = Bytes.size(encoded.code_bytes)
+  (syms, sym_idx_map) = build_symbols(encoded)
+  (str_offsets, strtab_bytes) = build_string_table(syms)
+
+  num_relocs = List.length(encoded.relocs)
+  num_syms = List.length(syms)
+  strtab_size = List.length(strtab_bytes)
+
+  sizeofcmds = 200
+  code_offset = 232
+  reloc_offset = if num_relocs > 0 { code_offset + code_size } else { 0 }
+  symtab_offset = code_offset + code_size + num_relocs * 8
+  strtab_offset = symtab_offset + num_syms * 16
+
+  mach_header = List.flatten(
+    [
+      push_u32_le(0xFEED_FACF),
+      push_u32_le(0x0100_000C),
+      push_u32_le(0x0000_0000),
+      push_u32_le(1),
+      push_u32_le(3),
+      push_u32_le(i64(sizeofcmds)),
+      push_u32_le(0x0000_2000),
+      push_u32_le(0),
+    ],
+  )
+
+  lc_segment_64 = List.flatten(
+    [
+      push_u32_le(0x19),
+      push_u32_le(152),
+      fixed_string_16(""),
+      push_u64_le(0),
+      push_u64_le(i64(code_size)),
+      push_u64_le(i64(code_offset)),
+      push_u64_le(i64(code_size)),
+      push_u32_le(7),
+      push_u32_le(7),
+      push_u32_le(1),
+      push_u32_le(0),
+    ],
+  )
+
+  section_text = List.flatten(
+    [
+      fixed_string_16("__text"),
+      fixed_string_16("__TEXT"),
+      push_u64_le(0),
+      push_u64_le(i64(code_size)),
+      push_u32_le(i64(code_offset)),
+      push_u32_le(2),
+      push_u32_le(i64(reloc_offset)),
+      push_u32_le(i64(num_relocs)),
+      push_u32_le(0x8000_0400),
+      push_u32_le(0),
+      push_u32_le(0),
+      push_u32_le(0),
+    ],
+  )
+
+  lc_build_version = List.flatten(
+    [
+      push_u32_le(0x32),
+      push_u32_le(24),
+      push_u32_le(1),
+      push_u32_le(0x000E_0000),
+      push_u32_le(0x000F_0000),
+      push_u32_le(0),
+    ],
+  )
+
+  lc_symtab = List.flatten(
+    [
+      push_u32_le(0x02),
+      push_u32_le(24),
+      push_u32_le(i64(symtab_offset)),
+      push_u32_le(i64(num_syms)),
+      push_u32_le(i64(strtab_offset)),
+      push_u32_le(i64(strtab_size)),
+    ],
+  )
+
+  reloc_bytes = List.flatten(List.map(encoded.relocs, |r| encode_reloc_branch26(r, sym_idx_map)))
+
+  symtab_bytes = List.flatten(
+    List.map(List.zip(str_offsets, syms), |pair| {
+      (strx, sym) = pair
+      encode_nlist_64(strx, sym)
+    }),
+  )
+
+  header_bytes = Bytes.from_list(
+    List.flatten([mach_header, lc_segment_64, section_text, lc_build_version, lc_symtab]),
+  ) match {
+    Some(b) -> b
+    None    -> fail MachoError(message: "invalid byte in Mach-O header")
+  }
+
+  tail_bytes = Bytes.from_list(List.flatten([reloc_bytes, symtab_bytes, strtab_bytes])) match {
+    Some(b) -> b
+    None    -> fail MachoError(message: "invalid byte in Mach-O tables")
+  }
+
+  Bytes.concat([header_bytes, encoded.code_bytes, tail_bytes])
+}
+
+fn align_up(n: Int, align: Int) -> Int {
+  rem = n % align
+  if rem == 0 { n } else { n + (align - rem) }
+}
+
+# Emit a standalone Apple Silicon arm64 Mach-O MH_EXECUTE binary with a self-signed
+# SHA-256 ad-hoc LC_CODE_SIGNATURE (runs directly on macOS without ld or codesign).
+pub fn emit_executable(encoded: EncodedModule, entry_name: String) -> Bytes fails MachoError {
+  linked = Encode.link_internal_calls(encoded) escape {
+    EncodeError(func_name:, message:) -> fail MachoError(
+      message: "link error in @#{func_name}: #{message}",
+    )
+  }
+  entry_sym = "_#{entry_name}"
+  entry_func = List.find(linked.funcs, |ef| ef.symbol == entry_sym) match {
+    Some(ef) -> ef
+    None     -> fail MachoError(message: "entry function `#{entry_name}` not found in module")
+  }
+
+  code_size = Bytes.size(linked.code_bytes)
+  code_off = 0x1000
+  # __TEXT segment must be a multiple of the Apple Silicon 16KB (0x4000) page size.
+  text_seg_size = align_up(code_off + code_size, 0x4000)
+
+  # Code signature parameters (4KB code-signing pages = 2^12)
+  cs_page_size = 4096
+  cs_page_log2 = 12
+  n_code_slots = text_seg_size / cs_page_size
+  ident_bytes = List.append(Bytes.to_list(Bytes.encode_utf8("lowir")), [0])
+  cd_header_len = 88
+  ident_off = cd_header_len
+  hash_off = ident_off + List.length(ident_bytes)
+  cd_len = hash_off + n_code_slots * 32
+  sb_len = 12 + 8 + cd_len
+  sig_size = align_up(sb_len, 16)
+  linkedit_off = text_seg_size
+  linkedit_vmsize = align_up(sig_size, 0x4000)
+
+  vm_base = 0x1_0000_0000
+  # 10 load commands:
+  # 72 + 152 + 72 + 32 + 56 + 24 + 24 + 24 + 80 + 16 = 552 bytes
+  lc_pagezero = List.flatten(
+    [
+      push_u32_le(0x19),
+      push_u32_le(72),
+      fixed_string_16("__PAGEZERO"),
+      push_u64_le(0),
+      push_u64_le(vm_base),
+      push_u64_le(0),
+      push_u64_le(0),
+      push_u32_le(0),
+      push_u32_le(0),
+      push_u32_le(0),
+      push_u32_le(0),
+    ],
+  )
+
+  lc_text_seg = List.flatten(
+    [
+      push_u32_le(0x19),
+      push_u32_le(152),
+      fixed_string_16("__TEXT"),
+      push_u64_le(vm_base),
+      push_u64_le(i64(text_seg_size)),
+      push_u64_le(0),
+      push_u64_le(i64(text_seg_size)),
+      push_u32_le(5), # RX
+      push_u32_le(5), # RX
+      push_u32_le(1),
+      push_u32_le(0),
+    ],
+  )
+
+  sec_text = List.flatten(
+    [
+      fixed_string_16("__text"),
+      fixed_string_16("__TEXT"),
+      push_u64_le(vm_base + i64(code_off)),
+      push_u64_le(i64(code_size)),
+      push_u32_le(i64(code_off)),
+      push_u32_le(2),
+      push_u32_le(0),
+      push_u32_le(0),
+      push_u32_le(0x8000_0400),
+      push_u32_le(0),
+      push_u32_le(0),
+      push_u32_le(0),
+    ],
+  )
+
+  lc_linkedit = List.flatten(
+    [
+      push_u32_le(0x19),
+      push_u32_le(72),
+      fixed_string_16("__LINKEDIT"),
+      push_u64_le(vm_base + i64(text_seg_size)),
+      push_u64_le(i64(linkedit_vmsize)),
+      push_u64_le(i64(linkedit_off)),
+      push_u64_le(i64(sig_size)),
+      push_u32_le(1), # R
+      push_u32_le(1), # R
+      push_u32_le(0),
+      push_u32_le(0),
+    ],
+  )
+
+  lc_dylinker = List.flatten(
+    [
+      push_u32_le(0x0E), # LC_LOAD_DYLINKER
+      push_u32_le(32),
+      push_u32_le(12),
+      fixed_string_n("/usr/lib/dyld", 20),
+    ],
+  )
+
+  lc_dylib = List.flatten(
+    [
+      push_u32_le(0x0C), # LC_LOAD_DYLIB
+      push_u32_le(56),
+      push_u32_le(24),
+      push_u32_le(2),
+      push_u32_le(0x054F_2803),
+      push_u32_le(0x0001_0000),
+      fixed_string_n("/usr/lib/libSystem.B.dylib", 32),
+    ],
+  )
+
+  lc_build_version = List.flatten(
+    [
+      push_u32_le(0x32),
+      push_u32_le(24),
+      push_u32_le(1),
+      push_u32_le(0x000E_0000),
+      push_u32_le(0x000F_0000),
+      push_u32_le(0),
+    ],
+  )
+
+  lc_main = List.flatten(
+    [
+      push_u32_le(0x8000_0028), # LC_MAIN
+      push_u32_le(24),
+      push_u64_le(i64(code_off + entry_func.offset)),
+      push_u64_le(0),
+    ],
+  )
+
+  lc_symtab = List.flatten(
+    [
+      push_u32_le(0x02),
+      push_u32_le(24),
+      push_u32_le(i64(linkedit_off)),
+      push_u32_le(0),
+      push_u32_le(i64(linkedit_off)),
+      push_u32_le(0),
+    ],
+  )
+
+  lc_dysymtab = List.flatten(
+    [
+      push_u32_le(0x0B), # LC_DYSYMTAB
+      push_u32_le(80),
+      zero_bytes(72),
+    ],
+  )
+
+  lc_codesig = List.flatten(
+    [
+      push_u32_le(0x1D), # LC_CODE_SIGNATURE
+      push_u32_le(16),
+      push_u32_le(i64(linkedit_off)),
+      push_u32_le(i64(sig_size)),
+    ],
+  )
+
+  cmds = List.flatten(
+    [
+      lc_pagezero,
+      lc_text_seg,
+      sec_text,
+      lc_linkedit,
+      lc_dylinker,
+      lc_dylib,
+      lc_build_version,
+      lc_main,
+      lc_symtab,
+      lc_dysymtab,
+      lc_codesig,
+    ],
+  )
+
+  mach_header = List.flatten(
+    [
+      push_u32_le(0xFEED_FACF), # MH_MAGIC_64
+      push_u32_le(0x0100_000C), # CPU_TYPE_ARM64
+      push_u32_le(0x0000_0000),
+      push_u32_le(2), # MH_EXECUTE
+      push_u32_le(10), # ncmds
+      push_u32_le(i64(List.length(cmds))),
+      push_u32_le(0x0020_0085), # MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+      push_u32_le(0),
+    ],
+  )
+
+  hdr_and_cmds = List.append(mach_header, cmds)
+  pad_before_code = code_off - List.length(hdr_and_cmds)
+  pad_after_code = text_seg_size - (code_off + code_size)
+
+  prefix_bytes = Bytes.from_list(List.append(hdr_and_cmds, zero_bytes(pad_before_code))) match {
+    Some(b) -> b
+    None    -> fail MachoError(message: "invalid byte in MH_EXECUTE header")
+  }
+  suffix_pad = Bytes.from_list(zero_bytes(pad_after_code)) match {
+    Some(b) -> b
+    None    -> fail MachoError(message: "invalid byte in MH_EXECUTE padding")
+  }
+  text_segment = Bytes.concat([prefix_bytes, linked.code_bytes, suffix_pad])
+
+  # Hash every 4KB page of __TEXT using our pure-Emela SHA-256 implementation!
+  page_hashes = List.flat_map(List.range(0, n_code_slots), |slot| {
+    page = Bytes.slice(text_segment, slot * cs_page_size, (slot + 1) * cs_page_size)
+    Sha256.digest(page)
+  })
+
+  # CodeDirectory v0x20400 (big-endian)
+  cd_bytes = List.flatten(
+    [
+      push_u32_be(0xFADE_0C02), # CSMAGIC_CODEDIRECTORY
+      push_u32_be(i64(cd_len)),
+      push_u32_be(0x0002_0400), # version 0x20400
+      push_u32_be(0x0002_0002), # CS_ADHOC | CS_LINKER_SIGNED
+      push_u32_be(i64(hash_off)),
+      push_u32_be(i64(ident_off)),
+      push_u32_be(0), # nSpecialSlots
+      push_u32_be(i64(n_code_slots)),
+      push_u32_be(i64(text_seg_size)),
+      [
+        32,
+        2,
+        0,
+        cs_page_log2,
+      ], # hashSize=32, hashType=SHA256(2), platform=0, pageSize=log2(4096)=12
+      push_u32_be(0), # spare2
+      push_u32_be(0), # scatterOffset
+      push_u32_be(0), # teamOffset
+      push_u32_be(0), # spare3
+      push_u64_be(0), # codeLimit64
+      push_u64_be(0), # execSegBase
+      push_u64_be(i64(text_seg_size)), # execSegLimit
+      push_u64_be(1), # CS_EXECSEG_MAIN_BINARY
+      ident_bytes,
+      page_hashes,
+    ],
+  )
+
+  super_blob = List.flatten(
+    [
+      push_u32_be(0xFADE_0CC0), # CSMAGIC_EMBEDDED_SIGNATURE
+      push_u32_be(i64(sb_len)),
+      push_u32_be(1), # count = 1
+      push_u32_be(0), # CSSLOT_CODEDIRECTORY = 0
+      push_u32_be(20), # offset = 12 + 8
+      cd_bytes,
+      zero_bytes(sig_size - sb_len),
+    ],
+  )
+
+  sig_bytes = Bytes.from_list(super_blob) match {
+    Some(b) -> b
+    None    -> fail MachoError(message: "invalid byte in LC_CODE_SIGNATURE")
+  }
+
+  Bytes.concat([text_segment, sig_bytes])
+}

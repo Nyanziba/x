@@ -1,0 +1,611 @@
+# Typed block-parameter SSA IR (I64 + F64 + NEON v2f64 + indexed memory + branchless)
+# and pretty printer.
+
+pub enum Ty {
+  Int
+  Float
+  Float32
+  Vec2
+  Vec4
+} derive Eq, Ord, Show
+
+pub type Param(id: Int, ty: Ty) derive Eq, Show
+
+pub enum Op {
+  # Integer / pointer operations
+  Const(Int64)
+  Copy(Int)
+  Add(Int, Int)
+  AddImm(Int, Int)
+  Sub(Int, Int)
+  SubImm(Int, Int)
+  Mul(Int, Int)
+  Div(Int, Int)
+  Rem(Int, Int)
+  Eq(Int, Int)
+  Ne(Int, Int)
+  Lt(Int, Int)
+  Le(Int, Int)
+  Gt(Int, Int)
+  Ge(Int, Int)
+  BitAnd(Int, Int)
+  BitOr(Int, Int)
+  BitXor(Int, Int)
+  ShlImm(Int, Int)
+  Sxtw(Int)
+  # Branchless selection / conditional increment (CSEL / CSINC)
+  Select(cond: Int, tval: Int, fval: Int)
+  CondInc(base: Int, cond: Int)
+  # Floating-point (IEEE-754 binary64) operations
+  FConst(Int64)
+  FAdd(Int, Int)
+  FSub(Int, Int)
+  FMul(Int, Int)
+  FDiv(Int, Int)
+  FMAdd(Int, Int, Int)
+  FSqrt(Int)
+  FFloor(Int)
+  FMin(Int, Int)
+  FLt(Int, Int)
+  FLe(Int, Int)
+  FGt(Int, Int)
+  FGe(Int, Int)
+  InBox3(x: Int, y: Int, z: Int, lo: Int, hi: Int)
+  InGrid3(fx: Int, fy: Int, fz: Int, zero: Int, nx: Int, ny: Int, nz: Int)
+  I64ToF64(Int)
+  F64ToI64(Int)
+  # Floating-point (IEEE-754 binary32 = Float32 / S-registers) operations
+  SConst(Int64)
+  SAdd(Int, Int)
+  SSub(Int, Int)
+  SMul(Int, Int)
+  SDiv(Int, Int)
+  SMAdd(Int, Int, Int)
+  SFloor(Int)
+  SMin(Int, Int)
+  SLt(Int, Int)
+  SLe(Int, Int)
+  SGt(Int, Int)
+  SGe(Int, Int)
+  SInBox3(x: Int, y: Int, z: Int, lo: Int, hi: Int)
+  SInGrid3(fx: Int, fy: Int, fz: Int, zero: Int, nx: Int, ny: Int, nz: Int)
+  I64ToF32(Int)
+  F32ToI64(Int)
+  F64ToF32(Int)
+  F32ToF64(Int)
+  # NEON 128-bit SIMD (2 x f64 = Vec2) operations
+  VLoad(base: Int, offset: Int)
+  VStore(base: Int, offset: Int, val: Int)
+  VSplat(Int)
+  VPack(Int, Int)
+  VLo(Int)
+  VHi(Int)
+  VAdd(Int, Int)
+  VSub(Int, Int)
+  VMul(Int, Int)
+  VDiv(Int, Int)
+  VFloor(Int)
+  VMin(Int, Int)
+  VFma(acc: Int, lhs: Int, rhs: Int)
+  VHAdd(Int)
+  VCmge(Int, Int)
+  VSubI64(Int, Int)
+  VAddI64(Int, Int)
+  VHAddI64(Int)
+  VStore3(base: Int, offset: Int, vx: Int, vy: Int, vz: Int)
+  # NEON 128-bit SIMD (4 x f32 / 4 x i32 = Vec4) operations for PCL PointXYZ (16B)
+  V4Load(base: Int, offset: Int)
+  V4Store(base: Int, offset: Int, val: Int)
+  V4Load4Lane(base: Int, offset: Int, lane: Int)
+  V4Store4(base: Int, offset: Int, vx: Int, vy: Int, vz: Int, vw: Int)
+  V4Splat(Int)
+  V4Add(Int, Int)
+  V4Sub(Int, Int)
+  V4Mul(Int, Int)
+  V4Div(Int, Int)
+  V4Floor(Int)
+  V4Min(Int, Int)
+  V4Fma(acc: Int, lhs: Int, rhs: Int)
+  V4HMin(Int)
+  V4HAdd(Int)
+  V4Cmge(Int, Int)
+  V4And(Int, Int)
+  V4SubI32(Int, Int)
+  V4AddI32(Int, Int)
+  V4HAddI32(Int)
+  V4ToI32(Int)
+  V4LaneI32(Int, Int)
+  # Memory & software prefetch operations
+  LoadI64(base: Int, offset: Int)
+  StoreI64(base: Int, offset: Int, val: Int)
+  LoadI32(base: Int, offset: Int)
+  StoreI32(base: Int, offset: Int, val: Int)
+  LoadF64(base: Int, offset: Int)
+  StoreF64(base: Int, offset: Int, val: Int)
+  LoadF32(base: Int, offset: Int)
+  StoreF32(base: Int, offset: Int, val: Int)
+  LoadI64Idx(base: Int, idx: Int)
+  StoreI64Idx(base: Int, idx: Int, val: Int)
+  LoadF64Idx(base: Int, idx: Int)
+  StoreF64Idx(base: Int, idx: Int, val: Int)
+  PrefetchRead(base: Int)
+  PrefetchWrite(base: Int)
+  # Calls
+  Call(callee: String, args: List[Int])
+} derive Eq, Show
+
+pub type Inst(dst: Int, ty: Ty, op: Op) derive Eq, Show
+
+pub enum Term {
+  Jump(target: Int, args: List[Int])
+  Branch(cond: Int, then_target: Int, then_args: List[Int], else_target: Int, else_args: List[Int])
+  Ret(Int)
+  Ret2(Int, Int)
+} derive Eq, Show
+
+pub type Block(id: Int, params: List[Param], insts: List[Inst], term: Term) derive Eq, Show
+
+pub type Func(name: String, params: List[Param], ret_ty: Ty, blocks: List[Block]) derive Eq, Show
+
+pub type Module(funcs: List[Func]) derive Eq, Show
+
+pub fn i64_param(id: Int) -> Param {
+  Param(id:, ty: Ty.Int)
+}
+
+pub fn f64_param(id: Int) -> Param {
+  Param(id:, ty: Ty.Float)
+}
+
+pub fn inst_i64(dst: Int, op: Op) -> Inst {
+  Inst(dst:, ty: Ty.Int, op:)
+}
+
+pub fn inst_f64(dst: Int, op: Op) -> Inst {
+  Inst(dst:, ty: Ty.Float, op:)
+}
+
+pub fn op_uses(op: Op) -> List[Int] {
+  op match {
+    Op.Const(_)                                       -> []
+    Op.Copy(a)                                        -> [a]
+    Op.Add(a, b)                                      -> [a, b]
+    Op.AddImm(a, _)                                   -> [a]
+    Op.Sub(a, b)                                      -> [a, b]
+    Op.SubImm(a, _)                                   -> [a]
+    Op.Mul(a, b)                                      -> [a, b]
+    Op.Div(a, b)                                      -> [a, b]
+    Op.Rem(a, b)                                      -> [a, b]
+    Op.Eq(a, b)                                       -> [a, b]
+    Op.Ne(a, b)                                       -> [a, b]
+    Op.Lt(a, b)                                       -> [a, b]
+    Op.Le(a, b)                                       -> [a, b]
+    Op.Gt(a, b)                                       -> [a, b]
+    Op.Ge(a, b)                                       -> [a, b]
+    Op.BitAnd(a, b)                                   -> [a, b]
+    Op.BitOr(a, b)                                    -> [a, b]
+    Op.BitXor(a, b)                                   -> [a, b]
+    Op.ShlImm(a, _)                                   -> [a]
+    Op.Sxtw(a)                                        -> [a]
+    Op.Select(cond:, tval:, fval:)                    -> [cond, tval, fval]
+    Op.CondInc(base:, cond:)                          -> [base, cond]
+    Op.FConst(_)                                      -> []
+    Op.FAdd(a, b)                                     -> [a, b]
+    Op.FSub(a, b)                                     -> [a, b]
+    Op.FMul(a, b)                                     -> [a, b]
+    Op.FDiv(a, b)                                     -> [a, b]
+    Op.FMAdd(a, b, c)                                 -> [a, b, c]
+    Op.FSqrt(a)                                       -> [a]
+    Op.FFloor(a)                                      -> [a]
+    Op.FMin(a, b)                                     -> [a, b]
+    Op.FLt(a, b)                                      -> [a, b]
+    Op.FLe(a, b)                                      -> [a, b]
+    Op.FGt(a, b)                                      -> [a, b]
+    Op.FGe(a, b)                                      -> [a, b]
+    Op.InBox3(x:, y:, z:, lo:, hi:)                   -> [x, y, z, lo, hi]
+    Op.InGrid3(fx:, fy:, fz:, zero:, nx:, ny:, nz:)   -> [fx, fy, fz, zero, nx, ny, nz]
+    Op.I64ToF64(a)                                    -> [a]
+    Op.F64ToI64(a)                                    -> [a]
+    Op.SConst(_)                                      -> []
+    Op.SAdd(a, b)                                     -> [a, b]
+    Op.SSub(a, b)                                     -> [a, b]
+    Op.SMul(a, b)                                     -> [a, b]
+    Op.SDiv(a, b)                                     -> [a, b]
+    Op.SMAdd(a, b, c)                                 -> [a, b, c]
+    Op.SFloor(a)                                      -> [a]
+    Op.SMin(a, b)                                     -> [a, b]
+    Op.SLt(a, b)                                      -> [a, b]
+    Op.SLe(a, b)                                      -> [a, b]
+    Op.SGt(a, b)                                      -> [a, b]
+    Op.SGe(a, b)                                      -> [a, b]
+    Op.SInBox3(x:, y:, z:, lo:, hi:)                  -> [x, y, z, lo, hi]
+    Op.SInGrid3(fx:, fy:, fz:, zero:, nx:, ny:, nz:)  -> [fx, fy, fz, zero, nx, ny, nz]
+    Op.I64ToF32(a)                                    -> [a]
+    Op.F32ToI64(a)                                    -> [a]
+    Op.F64ToF32(a)                                    -> [a]
+    Op.F32ToF64(a)                                    -> [a]
+    Op.VLoad(base:, offset: _)                        -> [base]
+    Op.VStore(base:, offset: _, val:)                 -> [base, val]
+    Op.VSplat(a)                                      -> [a]
+    Op.VPack(a, b)                                    -> [a, b]
+    Op.VLo(a)                                         -> [a]
+    Op.VHi(a)                                         -> [a]
+    Op.VAdd(a, b)                                     -> [a, b]
+    Op.VSub(a, b)                                     -> [a, b]
+    Op.VMul(a, b)                                     -> [a, b]
+    Op.VDiv(a, b)                                     -> [a, b]
+    Op.VFloor(a)                                      -> [a]
+    Op.VMin(a, b)                                     -> [a, b]
+    Op.VFma(acc:, lhs:, rhs:)                         -> [acc, lhs, rhs]
+    Op.VHAdd(a)                                       -> [a]
+    Op.VCmge(a, b)                                    -> [a, b]
+    Op.VSubI64(a, b)                                  -> [a, b]
+    Op.VAddI64(a, b)                                  -> [a, b]
+    Op.VHAddI64(a)                                    -> [a]
+    Op.VStore3(base:, offset: _, vx:, vy:, vz:)       -> [base, vx, vy, vz]
+    Op.V4Load(base:, offset: _)                       -> [base]
+    Op.V4Store(base:, offset: _, val:)                -> [base, val]
+    Op.V4Load4Lane(base:, offset: _, lane: _)         -> [base]
+    Op.V4Store4(base:, offset: _, vx:, vy:, vz:, vw:) -> [base, vx, vy, vz, vw]
+    Op.V4Splat(a)                                     -> [a]
+    Op.V4Add(a, b)                                    -> [a, b]
+    Op.V4Sub(a, b)                                    -> [a, b]
+    Op.V4Mul(a, b)                                    -> [a, b]
+    Op.V4Div(a, b)                                    -> [a, b]
+    Op.V4Floor(a)                                     -> [a]
+    Op.V4Min(a, b)                                    -> [a, b]
+    Op.V4Fma(acc:, lhs:, rhs:)                        -> [acc, lhs, rhs]
+    Op.V4HMin(a)                                      -> [a]
+    Op.V4HAdd(a)                                      -> [a]
+    Op.V4Cmge(a, b)                                   -> [a, b]
+    Op.V4And(a, b)                                    -> [a, b]
+    Op.V4SubI32(a, b)                                 -> [a, b]
+    Op.V4AddI32(a, b)                                 -> [a, b]
+    Op.V4HAddI32(a)                                   -> [a]
+    Op.V4ToI32(a)                                     -> [a]
+    Op.V4LaneI32(a, _)                                -> [a]
+    Op.LoadI64(base:, offset: _)                      -> [base]
+    Op.StoreI64(base:, offset: _, val:)               -> [base, val]
+    Op.LoadI32(base:, offset: _)                      -> [base]
+    Op.StoreI32(base:, offset: _, val:)               -> [base, val]
+    Op.LoadF64(base:, offset: _)                      -> [base]
+    Op.StoreF64(base:, offset: _, val:)               -> [base, val]
+    Op.LoadF32(base:, offset: _)                      -> [base]
+    Op.StoreF32(base:, offset: _, val:)               -> [base, val]
+    Op.LoadI64Idx(base:, idx:)                        -> [base, idx]
+    Op.StoreI64Idx(base:, idx:, val:)                 -> [base, idx, val]
+    Op.LoadF64Idx(base:, idx:)                        -> [base, idx]
+    Op.StoreF64Idx(base:, idx:, val:)                 -> [base, idx, val]
+    Op.PrefetchRead(base:)                            -> [base]
+    Op.PrefetchWrite(base:)                           -> [base]
+    Op.Call(callee: _, args:)                         -> args
+  }
+}
+
+pub fn term_uses(term: Term) -> List[Int] {
+  term match {
+    Term.Jump(target: _, args:) -> args
+    Term.Branch(cond:, then_target: _, then_args:, else_target: _, else_args:) -> {
+      [cond, ..List.append(then_args, else_args)]
+    }
+    Term.Ret(v)                 -> [v]
+    Term.Ret2(a, b)             -> [a, b]
+  }
+}
+
+pub fn term_successors(term: Term) -> List[Int] {
+  term match {
+    Term.Jump(target:, args: _) -> [target]
+    Term.Branch(cond: _, then_target:, then_args: _, else_target:, else_args: _) -> {
+      [then_target, else_target]
+    }
+    Term.Ret(_)                 -> []
+    Term.Ret2(_, _)             -> []
+  }
+}
+
+pub fn is_store_op(op: Op) -> Bool {
+  op match {
+    Op.StoreI64(..)      -> True
+    Op.StoreI32(..)      -> True
+    Op.StoreF64(..)      -> True
+    Op.StoreF32(..)      -> True
+    Op.StoreI64Idx(..)   -> True
+    Op.StoreF64Idx(..)   -> True
+    Op.VStore(..)        -> True
+    Op.VStore3(..)       -> True
+    Op.V4Store(..)       -> True
+    Op.V4Store4(..)      -> True
+    Op.PrefetchRead(..)  -> True
+    Op.PrefetchWrite(..) -> True
+    _                    -> False
+  }
+}
+
+pub fn is_pure_op(op: Op) -> Bool {
+  op match {
+    Op.Call(callee: _, args: _) -> False
+    Op.Div(_, _)                -> False
+    Op.Rem(_, _)                -> False
+    Op.V4Load4Lane(..)          -> False
+    _                           -> is_store_op(op) == False
+  }
+}
+
+pub fn format_ty(ty: Ty) -> String {
+  ty match {
+    Ty.Int     -> "i64"
+    Ty.Float   -> "f64"
+    Ty.Float32 -> "f32"
+    Ty.Vec2    -> "v2f64"
+    Ty.Vec4    -> "v4f32"
+  }
+}
+
+pub fn format_val(v: Int) -> String {
+  "v#{Int.to_string(v)}"
+}
+
+fn format_param(p: Param) -> String {
+  "#{format_val(p.id)}: #{format_ty(p.ty)}"
+}
+
+fn format_param_list(ps: List[Param]) -> String {
+  List.join(List.map(ps, format_param), ", ")
+}
+
+fn format_val_list(vs: List[Int]) -> String {
+  List.join(List.map(vs, format_val), ", ")
+}
+
+fn format_op(op: Op) -> String {
+  op match {
+    Op.Const(n)                -> "const #{Int64.to_string(n)}"
+    Op.Copy(a)                 -> "copy #{format_val(a)}"
+    Op.Add(a, b)               -> "add #{format_val(a)}, #{format_val(b)}"
+    Op.AddImm(a, k)            -> "addi #{format_val(a)}, #{Int.to_string(k)}"
+    Op.Sub(a, b)               -> "sub #{format_val(a)}, #{format_val(b)}"
+    Op.SubImm(a, k)            -> "subi #{format_val(a)}, #{Int.to_string(k)}"
+    Op.Mul(a, b)               -> "mul #{format_val(a)}, #{format_val(b)}"
+    Op.Div(a, b)               -> "sdiv #{format_val(a)}, #{format_val(b)}"
+    Op.Rem(a, b)               -> "srem #{format_val(a)}, #{format_val(b)}"
+    Op.Eq(a, b)                -> "cmp.eq #{format_val(a)}, #{format_val(b)}"
+    Op.Ne(a, b)                -> "cmp.ne #{format_val(a)}, #{format_val(b)}"
+    Op.Lt(a, b)                -> "cmp.lt #{format_val(a)}, #{format_val(b)}"
+    Op.Le(a, b)                -> "cmp.le #{format_val(a)}, #{format_val(b)}"
+    Op.Gt(a, b)                -> "cmp.gt #{format_val(a)}, #{format_val(b)}"
+    Op.Ge(a, b)                -> "cmp.ge #{format_val(a)}, #{format_val(b)}"
+    Op.BitAnd(a, b)            -> "and #{format_val(a)}, #{format_val(b)}"
+    Op.BitOr(a, b)             -> "or #{format_val(a)}, #{format_val(b)}"
+    Op.BitXor(a, b)            -> "xor #{format_val(a)}, #{format_val(b)}"
+    Op.ShlImm(a, k)            -> "shli #{format_val(a)}, #{Int.to_string(k)}"
+    Op.Sxtw(a)                 -> "sxtw #{format_val(a)}"
+    Op.Select(
+      cond:,
+      tval:,
+      fval:,
+    ) -> "select #{format_val(cond)}, #{format_val(tval)}, #{format_val(fval)}"
+    Op.CondInc(base:, cond:)   -> "cond_inc #{format_val(base)}, #{format_val(cond)}"
+    Op.FConst(bits)            -> "fconst.bits #{Int64.to_string(bits)}"
+    Op.FAdd(a, b)              -> "fadd #{format_val(a)}, #{format_val(b)}"
+    Op.FSub(a, b)              -> "fsub #{format_val(a)}, #{format_val(b)}"
+    Op.FMul(a, b)              -> "fmul #{format_val(a)}, #{format_val(b)}"
+    Op.FDiv(a, b)              -> "fdiv #{format_val(a)}, #{format_val(b)}"
+    Op.FMAdd(a, b, c)          -> "fmadd #{format_val(a)}, #{format_val(b)}, #{format_val(c)}"
+    Op.FSqrt(a)                -> "fsqrt #{format_val(a)}"
+    Op.FFloor(a)               -> "ffloor #{format_val(a)}"
+    Op.FMin(a, b)              -> "fmin #{format_val(a)}, #{format_val(b)}"
+    Op.FLt(a, b)               -> "fcmp.lt #{format_val(a)}, #{format_val(b)}"
+    Op.FLe(a, b)               -> "fcmp.le #{format_val(a)}, #{format_val(b)}"
+    Op.FGt(a, b)               -> "fcmp.gt #{format_val(a)}, #{format_val(b)}"
+    Op.FGe(a, b)               -> "fcmp.ge #{format_val(a)}, #{format_val(b)}"
+    Op.InBox3(
+      x:,
+      y:,
+      z:,
+      lo:,
+      hi:,
+    ) -> "in_box3 #{format_val(x)}, #{format_val(y)}, #{format_val(z)}, [#{format_val(lo)}, #{format_val(hi)}]"
+    Op.InGrid3(
+      fx:,
+      fy:,
+      fz:,
+      zero:,
+      nx:,
+      ny:,
+      nz:,
+    ) -> "in_grid3 #{format_val(fx)}, #{format_val(fy)}, #{format_val(fz)}, [#{format_val(zero)}, #{format_val(nx)}/#{format_val(ny)}/#{format_val(nz)})"
+    Op.I64ToF64(a)             -> "scvtf #{format_val(a)}"
+    Op.F64ToI64(a)             -> "fcvtzs #{format_val(a)}"
+    Op.SConst(bits)            -> "sconst.bits #{Int64.to_string(bits)}"
+    Op.SAdd(a, b)              -> "sadd #{format_val(a)}, #{format_val(b)}"
+    Op.SSub(a, b)              -> "ssub #{format_val(a)}, #{format_val(b)}"
+    Op.SMul(a, b)              -> "smul #{format_val(a)}, #{format_val(b)}"
+    Op.SDiv(a, b)              -> "sdiv.f32 #{format_val(a)}, #{format_val(b)}"
+    Op.SMAdd(a, b, c)          -> "smadd #{format_val(a)}, #{format_val(b)}, #{format_val(c)}"
+    Op.SFloor(a)               -> "sfloor #{format_val(a)}"
+    Op.SMin(a, b)              -> "smin #{format_val(a)}, #{format_val(b)}"
+    Op.SLt(a, b)               -> "scmp.lt #{format_val(a)}, #{format_val(b)}"
+    Op.SLe(a, b)               -> "scmp.le #{format_val(a)}, #{format_val(b)}"
+    Op.SGt(a, b)               -> "scmp.gt #{format_val(a)}, #{format_val(b)}"
+    Op.SGe(a, b)               -> "scmp.ge #{format_val(a)}, #{format_val(b)}"
+    Op.SInBox3(
+      x:,
+      y:,
+      z:,
+      lo:,
+      hi:,
+    ) -> "sin_box3 #{format_val(x)}, #{format_val(y)}, #{format_val(z)}, [#{format_val(lo)}, #{format_val(hi)}]"
+    Op.SInGrid3(
+      fx:,
+      fy:,
+      fz:,
+      zero:,
+      nx:,
+      ny:,
+      nz:,
+    ) -> "sin_grid3 #{format_val(fx)}, #{format_val(fy)}, #{format_val(fz)}, [#{format_val(zero)}, #{format_val(nx)}/#{format_val(ny)}/#{format_val(nz)})"
+    Op.I64ToF32(a)             -> "scvtf.s #{format_val(a)}"
+    Op.F32ToI64(a)             -> "fcvtzs.s #{format_val(a)}"
+    Op.F64ToF32(a)             -> "fcvt.s.d #{format_val(a)}"
+    Op.F32ToF64(a)             -> "fcvt.d.s #{format_val(a)}"
+    Op.VLoad(base:, offset:)   -> "vload [#{format_val(base)} + #{Int.to_string(offset)}]"
+    Op.VStore(
+      base:,
+      offset:,
+      val:,
+    ) -> "vstore [#{format_val(base)} + #{Int.to_string(offset)}], #{format_val(val)}"
+    Op.VSplat(a)               -> "vsplat #{format_val(a)}"
+    Op.VPack(a, b)             -> "vpack #{format_val(a)}, #{format_val(b)}"
+    Op.VLo(a)                  -> "vlo #{format_val(a)}"
+    Op.VHi(a)                  -> "vhi #{format_val(a)}"
+    Op.VAdd(a, b)              -> "vadd #{format_val(a)}, #{format_val(b)}"
+    Op.VSub(a, b)              -> "vsub #{format_val(a)}, #{format_val(b)}"
+    Op.VMul(a, b)              -> "vmul #{format_val(a)}, #{format_val(b)}"
+    Op.VDiv(a, b)              -> "vdiv #{format_val(a)}, #{format_val(b)}"
+    Op.VFloor(a)               -> "vfloor #{format_val(a)}"
+    Op.VMin(a, b)              -> "vmin #{format_val(a)}, #{format_val(b)}"
+    Op.VFma(acc:, lhs:, rhs:)  -> "vfma #{format_val(acc)}, #{format_val(lhs)}, #{format_val(rhs)}"
+    Op.VHAdd(a)                -> "vhadd #{format_val(a)}"
+    Op.VCmge(a, b)             -> "vcmge #{format_val(a)}, #{format_val(b)}"
+    Op.VSubI64(a, b)           -> "vsub.i64 #{format_val(a)}, #{format_val(b)}"
+    Op.VAddI64(a, b)           -> "vadd.i64 #{format_val(a)}, #{format_val(b)}"
+    Op.VHAddI64(a)             -> "vhadd.i64 #{format_val(a)}"
+    Op.VStore3(
+      base:,
+      offset:,
+      vx:,
+      vy:,
+      vz:,
+    ) -> "vstore3 [#{format_val(base)} + #{Int.to_string(offset)}], #{format_val(vx)}, #{format_val(vy)}, #{format_val(vz)}"
+    Op.V4Load(base:, offset:)  -> "v4load [#{format_val(base)} + #{Int.to_string(offset)}]"
+    Op.V4Store(
+      base:,
+      offset:,
+      val:,
+    ) -> "v4store [#{format_val(base)} + #{Int.to_string(offset)}], #{format_val(val)}"
+    Op.V4Load4Lane(
+      base:,
+      offset:,
+      lane:,
+    ) -> "v4load4.#{Int.to_string(lane)} [#{format_val(base)} + #{Int.to_string(offset)}]"
+    Op.V4Store4(
+      base:,
+      offset:,
+      vx:,
+      vy:,
+      vz:,
+      vw:,
+    ) -> "v4store4 [#{format_val(base)} + #{Int.to_string(offset)}], #{format_val(vx)}, #{format_val(vy)}, #{format_val(vz)}, #{format_val(vw)}"
+    Op.V4Splat(a)              -> "v4splat #{format_val(a)}"
+    Op.V4Add(a, b)             -> "v4add #{format_val(a)}, #{format_val(b)}"
+    Op.V4Sub(a, b)             -> "v4sub #{format_val(a)}, #{format_val(b)}"
+    Op.V4Mul(a, b)             -> "v4mul #{format_val(a)}, #{format_val(b)}"
+    Op.V4Div(a, b)             -> "v4div #{format_val(a)}, #{format_val(b)}"
+    Op.V4Floor(a)              -> "v4floor #{format_val(a)}"
+    Op.V4Min(a, b)             -> "v4min #{format_val(a)}, #{format_val(b)}"
+    Op.V4Fma(acc:, lhs:, rhs:) -> "v4fma #{format_val(acc)}, #{format_val(lhs)}, #{format_val(rhs)}"
+    Op.V4HMin(a)               -> "v4hmin #{format_val(a)}"
+    Op.V4HAdd(a)               -> "v4hadd #{format_val(a)}"
+    Op.V4Cmge(a, b)            -> "v4cmge #{format_val(a)}, #{format_val(b)}"
+    Op.V4And(a, b)             -> "v4and #{format_val(a)}, #{format_val(b)}"
+    Op.V4SubI32(a, b)          -> "v4sub.i32 #{format_val(a)}, #{format_val(b)}"
+    Op.V4AddI32(a, b)          -> "v4add.i32 #{format_val(a)}, #{format_val(b)}"
+    Op.V4HAddI32(a)            -> "v4hadd.i32 #{format_val(a)}"
+    Op.V4ToI32(a)              -> "v4toi32 #{format_val(a)}"
+    Op.V4LaneI32(a, lane)      -> "v4lane.i32 #{format_val(a)}[#{Int.to_string(lane)}]"
+    Op.LoadI64(base:, offset:) -> "load.i64 [#{format_val(base)} + #{Int.to_string(offset)}]"
+    Op.StoreI64(
+      base:,
+      offset:,
+      val:,
+    ) -> "store.i64 [#{format_val(base)} + #{Int.to_string(offset)}], #{format_val(val)}"
+    Op.LoadI32(base:, offset:) -> "load.i32 [#{format_val(base)} + #{Int.to_string(offset)}]"
+    Op.StoreI32(
+      base:,
+      offset:,
+      val:,
+    ) -> "store.i32 [#{format_val(base)} + #{Int.to_string(offset)}], #{format_val(val)}"
+    Op.LoadF64(base:, offset:) -> "load.f64 [#{format_val(base)} + #{Int.to_string(offset)}]"
+    Op.StoreF64(
+      base:,
+      offset:,
+      val:,
+    ) -> "store.f64 [#{format_val(base)} + #{Int.to_string(offset)}], #{format_val(val)}"
+    Op.LoadF32(base:, offset:) -> "load.f32 [#{format_val(base)} + #{Int.to_string(offset)}]"
+    Op.StoreF32(
+      base:,
+      offset:,
+      val:,
+    ) -> "store.f32 [#{format_val(base)} + #{Int.to_string(offset)}], #{format_val(val)}"
+    Op.LoadI64Idx(base:, idx:) -> "load.i64 [#{format_val(base)} + #{format_val(idx)}*8]"
+    Op.StoreI64Idx(
+      base:,
+      idx:,
+      val:,
+    ) -> "store.i64 [#{format_val(base)} + #{format_val(idx)}*8], #{format_val(val)}"
+    Op.LoadF64Idx(base:, idx:) -> "load.f64 [#{format_val(base)} + #{format_val(idx)}*8]"
+    Op.StoreF64Idx(
+      base:,
+      idx:,
+      val:,
+    ) -> "store.f64 [#{format_val(base)} + #{format_val(idx)}*8], #{format_val(val)}"
+    Op.PrefetchRead(base:)     -> "prfm.r [#{format_val(base)}]"
+    Op.PrefetchWrite(base:)    -> "prfm.w [#{format_val(base)}]"
+    Op.Call(callee:, args:)    -> "call @#{callee}(#{format_val_list(args)})"
+  }
+}
+
+fn format_term(term: Term) -> String {
+  term match {
+    Term.Jump(target:, args:) -> {
+      if List.is_empty(args) {
+        "jmp b#{Int.to_string(target)}"
+      } else {
+        "jmp b#{Int.to_string(target)}(#{format_val_list(args)})"
+      }
+    }
+    Term.Branch(cond:, then_target:, then_args:, else_target:, else_args:) -> {
+      then_str = if List.is_empty(then_args) {
+        "b#{Int.to_string(then_target)}"
+      } else {
+        "b#{Int.to_string(then_target)}(#{format_val_list(then_args)})"
+      }
+      else_str = if List.is_empty(else_args) {
+        "b#{Int.to_string(else_target)}"
+      } else {
+        "b#{Int.to_string(else_target)}(#{format_val_list(else_args)})"
+      }
+      "br #{format_val(cond)}, #{then_str}, #{else_str}"
+    }
+    Term.Ret(v)     -> "ret #{format_val(v)}"
+    Term.Ret2(a, b) -> "ret2 #{format_val(a)}, #{format_val(b)}"
+  }
+}
+
+fn format_block(block: Block) -> String {
+  header = if List.is_empty(block.params) {
+    "  b#{Int.to_string(block.id)}:"
+  } else {
+    "  b#{Int.to_string(block.id)}(#{format_param_list(block.params)}):"
+  }
+  inst_lines = List.map(block.insts, |inst| {
+    if is_store_op(inst.op) {
+      "    #{format_op(inst.op)}"
+    } else {
+      "    #{format_val(inst.dst)}: #{format_ty(inst.ty)} = #{format_op(inst.op)}"
+    }
+  })
+  term_line = "    #{format_term(block.term)}"
+  List.join([header, ..List.append(inst_lines, [term_line])], "\n")
+}
+
+pub fn format_func(func: Func) -> String {
+  header = "fn @#{func.name}(#{format_param_list(func.params)}) -> #{format_ty(func.ret_ty)} {"
+  body = List.join(List.map(func.blocks, format_block), "\n")
+  "#{header}\n#{body}\n}"
+}
+
+pub fn format_module(m: Module) -> String {
+  List.join(List.map(m.funcs, format_func), "\n\n")
+}

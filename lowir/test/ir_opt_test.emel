@@ -1,0 +1,124 @@
+import Ir.{Block, Func, Inst, Module, Op, Term, Ty, i64_param, inst_i64}
+import Opt
+import Samples
+import Verify.{VerifyError}
+
+fn verify_ok(f: Func) -> Bool {
+  {
+    Verify.verify_func(f)
+    True
+  } escape {
+    VerifyError(..) -> False
+  }
+}
+
+@test
+fn all_samples_pass_verification() {
+  Samples.get_sample("all") match {
+    None -> assert False
+    Some(m) -> {
+      List.each(m.funcs, |f| {
+        assert verify_ok(f)
+        assert verify_ok(Opt.optimize_func(f))
+      })
+    }
+  }
+}
+
+@test
+fn verifier_rejects_duplicate_def() {
+  bad = Func(
+    name: "dup",
+    params: [i64_param(0)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(
+        id: 0,
+        params: [],
+        insts: [inst_i64(0, Op.Const(Int64.from_int(1)))],
+        term: Term.Ret(0),
+      ),
+    ],
+  )
+  assert verify_ok(bad) == False
+}
+
+@test
+fn verifier_rejects_undefined_use() {
+  bad = Func(
+    name: "undef",
+    params: [i64_param(0)],
+    ret_ty: Ty.Int,
+    blocks: [Block(id: 0, params: [], insts: [inst_i64(1, Op.Add(0, 99))], term: Term.Ret(1))],
+  )
+  assert verify_ok(bad) == False
+}
+
+@test
+fn verifier_rejects_block_arg_arity_mismatch() {
+  bad = Func(
+    name: "arity",
+    params: [i64_param(0)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(id: 0, params: [], insts: [], term: Term.Jump(target: 1, args: [0])),
+      Block(id: 1, params: [i64_param(1), i64_param(2)], insts: [], term: Term.Ret(1)),
+    ],
+  )
+  assert verify_ok(bad) == False
+}
+
+@test
+fn verifier_rejects_jump_to_entry() {
+  bad = Func(
+    name: "jump_entry",
+    params: [i64_param(0)],
+    ret_ty: Ty.Int,
+    blocks: [Block(id: 0, params: [], insts: [], term: Term.Jump(target: 0, args: []))],
+  )
+  assert verify_ok(bad) == False
+}
+
+@test
+fn optimizer_folds_constants_branches_and_prunes_dead_code() {
+  raw = Samples.const_fold_func()
+  opt = Opt.optimize_func(raw)
+  # Block 2 (unreachable else branch) must be pruned, leaving only b0 and b1.
+  assert List.length(opt.blocks) == 2
+  # Inside b0, 10 instructions collapse down to a single AddImm(0, 42)!
+  List.head(opt.blocks) match {
+    None -> assert False
+    Some(b0) -> {
+      assert List.length(b0.insts) == 1
+      b0.term match {
+        Term.Jump(target: 1, args: [8]) -> assert True
+        _                               -> assert False
+      }
+    }
+  }
+}
+
+@test
+fn optimizer_preserves_side_effecting_calls() {
+  f = Func(
+    name: "keep_call",
+    params: [i64_param(0)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(
+        id: 0,
+        params: [],
+        insts: [
+          inst_i64(1, Op.Call(callee: "fib", args: [0])),
+          inst_i64(2, Op.Const(Int64.from_int(7))),
+        ],
+        term: Term.Ret(2),
+      ),
+    ],
+  )
+  opt = Opt.optimize_func(f)
+  List.head(opt.blocks) match {
+    None     -> assert False
+    Some(b0) -> assert List.length(b0.insts) == 2
+  }
+}

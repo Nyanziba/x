@@ -1,0 +1,562 @@
+# Two-bank (GPR + FPR) CFG-based liveness analysis and Linear Scan register allocator
+# for Darwin arm64 (AAPCS64).
+
+import Ir.{Block, Func, Inst, Op, Param, Term, Ty}
+import Std.Map.{Map}
+import Std.Set.{Set}
+
+pub enum Location {
+  Reg(Int)
+  FReg(Int)
+  VReg(Int)
+  Stack(Int)
+} derive Eq, Ord, Show
+
+pub type LiveRange(val: Int, ty: Ty, start: Int, end: Int, crosses_call: Bool) derive Eq, Show
+
+pub type AllocConfig(
+  caller_regs: List[Int],
+  callee_regs: List[Int],
+  caller_fregs: List[Int],
+  callee_fregs: List[Int],
+) derive Eq, Show
+
+pub type RegAllocResult(
+  ranges: List[LiveRange],
+  val_types: Map[Int, Ty],
+  locations: Map[Int, Location],
+  used_callee_regs: List[Int],
+  used_callee_fregs: List[Int],
+  spill_slots: Int,
+) derive Eq, Show
+
+pub fn default_arm64_config() -> AllocConfig {
+  # GPR: x9..x15 caller-saved, x19..x28 callee-saved (x16/x17 scratch, x18 reserved by Darwin)
+  # FPR/NEON: two contiguous 12-reg banks [v16..v27] (caller) and [v4..v7 (caller), v8..v15 (callee)]
+  # = 24 SIMD regs with zero boundary breaks for contiguous LD3.2D/ST3.2D triplets!
+  AllocConfig(
+    caller_regs: [9, 10, 11, 12, 13, 14, 15],
+    callee_regs: [19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+    caller_fregs: [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 4, 5, 6, 7],
+    callee_fregs: [8, 9, 10, 11, 12, 13, 14, 15],
+  )
+}
+
+type BlockPositions(id: Int, start_pos: Int, end_pos: Int, inst_positions: List[(Int, Inst)])
+
+type Linearized(blocks: List[BlockPositions], call_points: List[Int], block_map: Map[Int, Block])
+
+fn linearize_blocks(
+  blocks: List[Block],
+  pos: Int,
+  acc_blocks: List[BlockPositions],
+  acc_calls: List[Int],
+  acc_map: Map[Int, Block],
+) -> Linearized {
+  blocks match {
+    [] -> Linearized(
+      blocks: List.reverse(acc_blocks),
+      call_points: List.reverse(acc_calls),
+      block_map: acc_map,
+    )
+    [block, ..rest] -> {
+      start_pos = pos
+      (next_pos, rev_insts, calls1) = List.fold(
+        block.insts,
+        (pos + 1, [], acc_calls),
+        |state, inst| {
+          (p, ips, cs) = state
+          cs1 = inst.op match {
+            Op.Call(callee: _, args: _) -> [p, ..cs]
+            _                           -> cs
+          }
+          (p + 1, [(p, inst), ..ips], cs1)
+        },
+      )
+      end_pos = next_pos
+      bp = BlockPositions(
+        id: block.id,
+        start_pos:,
+        end_pos:,
+        inst_positions: List.reverse(rev_insts),
+      )
+      linearize_blocks(
+        rest,
+        end_pos + 1,
+        [bp, ..acc_blocks],
+        calls1,
+        Map.insert(acc_map, block.id, block),
+      )
+    }
+  }
+}
+
+fn collect_val_types(func: Func) -> Map[Int, Ty] {
+  m0 = List.fold(func.params, Map.empty(), |m, p| Map.insert(m, p.id, p.ty))
+  List.fold(func.blocks, m0, |m, block| {
+    m1 = List.fold(block.params, m, |acc, p| Map.insert(acc, p.id, p.ty))
+    List.fold(
+      block.insts,
+      m1,
+      |acc, inst| if Ir.is_store_op(inst.op) {
+        acc
+      } else {
+        Map.insert(acc, inst.dst, inst.ty)
+      },
+    )
+  })
+}
+
+fn set_diff(a: Set[Int], b: Set[Int]) -> Set[Int] {
+  Set.filter(a, |x| Set.contains(b, x) == False)
+}
+
+fn param_ids(ps: List[Param]) -> List[Int] {
+  List.map(ps, |p| p.id)
+}
+
+fn block_use_def(func_params: List[Param], is_entry: Bool, block: Block) -> (Set[Int], Set[Int]) {
+  init_defs = if is_entry {
+    Set.from_list(param_ids(func_params))
+  } else {
+    Set.from_list(param_ids(block.params))
+  }
+  (uses1, defs1) = List.fold(block.insts, (Set.empty(), init_defs), |state, inst| {
+    (u, d) = state
+    u1 = List.fold(
+      Ir.op_uses(inst.op),
+      u,
+      |acc, v| if Set.contains(d, v) { acc } else { Set.insert(acc, v) },
+    )
+    d1 = if Ir.is_store_op(inst.op) { d } else { Set.insert(d, inst.dst) }
+    (u1, d1)
+  })
+  term_direct_uses = block.term match {
+    Term.Jump(target: _, args: _)                                                  -> []
+    Term.Branch(cond:, then_target: _, then_args: _, else_target: _, else_args: _) -> [cond]
+    Term.Ret(v)                                                                    -> [v]
+    Term.Ret2(a, b)                                                                -> [a, b]
+  }
+  uses2 = List.fold(
+    term_direct_uses,
+    uses1,
+    |acc, v| if Set.contains(defs1, v) { acc } else { Set.insert(acc, v) },
+  )
+  (uses2, defs1)
+}
+
+fn outgoing_edges(term: Term) -> List[(Int, List[Int])] {
+  term match {
+    Term.Jump(target:, args:) -> [(target, args)]
+    Term.Branch(cond: _, then_target:, then_args:, else_target:, else_args:) -> {
+      [(then_target, then_args), (else_target, else_args)]
+    }
+    Term.Ret(_)               -> []
+    Term.Ret2(_, _)           -> []
+  }
+}
+
+fn compute_liveness_step(
+  blocks: List[Block],
+  block_map: Map[Int, Block],
+  use_map: Map[Int, Set[Int]],
+  def_map: Map[Int, Set[Int]],
+  live_in: Map[Int, Set[Int]],
+  live_out: Map[Int, Set[Int]],
+) -> (Map[Int, Set[Int]], Map[Int, Set[Int]], Bool) {
+  List.fold(List.reverse(blocks), (live_in, live_out, False), |state, block| {
+    (lin, lout, changed) = state
+    edges = outgoing_edges(block.term)
+    new_out = List.fold(edges, Set.empty(), |acc, edge| {
+      (target, args) = edge
+      succ_in = Map.get(lin, target) |> Option.or(Set.empty())
+      succ_params = Map.get(block_map, target) match {
+        None     -> Set.empty()
+        Some(sb) -> Set.from_list(param_ids(sb.params))
+      }
+      from_succ = set_diff(succ_in, succ_params)
+      with_succ = Set.union(acc, from_succ)
+      Set.union(with_succ, Set.from_list(args))
+    })
+    b_use = Map.get(use_map, block.id) |> Option.or(Set.empty())
+    b_def = Map.get(def_map, block.id) |> Option.or(Set.empty())
+    new_in = Set.union(b_use, set_diff(new_out, b_def))
+    old_in = Map.get(lin, block.id) |> Option.or(Set.empty())
+    old_out = Map.get(lout, block.id) |> Option.or(Set.empty())
+    diff = (new_in != old_in) || (new_out != old_out)
+    (Map.insert(lin, block.id, new_in), Map.insert(lout, block.id, new_out), changed || diff)
+  })
+}
+
+fn compute_liveness_iter(
+  blocks: List[Block],
+  block_map: Map[Int, Block],
+  use_map: Map[Int, Set[Int]],
+  def_map: Map[Int, Set[Int]],
+  live_in: Map[Int, Set[Int]],
+  live_out: Map[Int, Set[Int]],
+  fuel: Int,
+) -> (Map[Int, Set[Int]], Map[Int, Set[Int]]) {
+  if fuel <= 0 {
+    (live_in, live_out)
+  } else {
+    (lin1, lout1, changed) = compute_liveness_step(
+      blocks,
+      block_map,
+      use_map,
+      def_map,
+      live_in,
+      live_out,
+    )
+    if changed {
+      compute_liveness_iter(blocks, block_map, use_map, def_map, lin1, lout1, fuel - 1)
+    } else {
+      (lin1, lout1)
+    }
+  }
+}
+
+fn extend_span(spans: Map[Int, (Int, Int)], v: Int, pos: Int) -> Map[Int, (Int, Int)] {
+  Map.get(spans, v) match {
+    None         -> Map.insert(spans, v, (pos, pos))
+    Some((s, e)) -> Map.insert(spans, v, (Int.min(s, pos), Int.max(e, pos)))
+  }
+}
+
+fn build_live_ranges(func: Func, val_types: Map[Int, Ty]) -> List[LiveRange] {
+  lin = linearize_blocks(func.blocks, 0, [], [], Map.empty())
+  entry_id = List.head(func.blocks) match {
+    None    -> -1
+    Some(b) -> b.id
+  }
+  (use_map, def_map) = List.fold(func.blocks, (Map.empty(), Map.empty()), |acc, b| {
+    (um, dm) = acc
+    (u, d) = block_use_def(func.params, b.id == entry_id, b)
+    (Map.insert(um, b.id, u), Map.insert(dm, b.id, d))
+  })
+  (live_in, live_out) = compute_liveness_iter(
+    func.blocks,
+    lin.block_map,
+    use_map,
+    def_map,
+    Map.empty(),
+    Map.empty(),
+    64,
+  )
+
+  spans0 = List.fold(lin.blocks, Map.empty(), |spans, bp| {
+    block = Map.get(lin.block_map, bp.id)
+    spans_entry = if bp.id == entry_id {
+      List.fold(func.params, spans, |m, p| extend_span(m, p.id, bp.start_pos))
+    } else {
+      spans
+    }
+    spans_bparams = block match {
+      None    -> spans_entry
+      Some(b) -> List.fold(b.params, spans_entry, |m, p| extend_span(m, p.id, bp.start_pos))
+    }
+    spans_in = Set.fold(
+      Map.get(live_in, bp.id) |> Option.or(Set.empty()),
+      spans_bparams,
+      |m, v| extend_span(m, v, bp.start_pos),
+    )
+    spans_insts = List.fold(bp.inst_positions, spans_in, |m, pair| {
+      (pos, inst) = pair
+      m1 = List.fold(Ir.op_uses(inst.op), m, |acc, u| extend_span(acc, u, pos))
+      # For VFma/V4Fma(acc, lhs, rhs), keep lhs & rhs live through `pos` so dst cannot clobber
+      # them before `mov dst, acc; fmla dst, lhs, rhs`, while still letting dst coalesce with acc!
+      m2 = inst.op match {
+        Op.VFma(acc: _, lhs:, rhs:)  -> extend_span(extend_span(m1, lhs, pos + 1), rhs, pos + 1)
+        Op.V4Fma(acc: _, lhs:, rhs:) -> extend_span(extend_span(m1, lhs, pos + 1), rhs, pos + 1)
+        _                            -> m1
+      }
+      if Ir.is_store_op(inst.op) {
+        m2
+      } else {
+        extend_span(m2, inst.dst, pos)
+      }
+    })
+    spans_term = block match {
+      None    -> spans_insts
+      Some(b) -> List.fold(Ir.term_uses(b.term), spans_insts, |m, u| extend_span(m, u, bp.end_pos))
+    }
+    Set.fold(
+      Map.get(live_out, bp.id) |> Option.or(Set.empty()),
+      spans_term,
+      |m, v| extend_span(m, v, bp.end_pos),
+    )
+  })
+
+  unsorted = List.map(Map.to_list(spans0), |entry| {
+    (val, (start, end)) = entry
+    crosses = List.any(lin.call_points, |cp| start < cp && cp < end)
+    ty = Map.get(val_types, val) |> Option.or(Ty.Int)
+    LiveRange(val:, ty:, start:, end:, crosses_call: crosses)
+  })
+  List.sort_by(
+    unsorted,
+    |a, b| Ord.compare(a.start, b.start) match {
+      Ordering.Equal -> Ord.compare(a.val, b.val)
+      other          -> other
+    },
+  )
+}
+
+type ActiveItem(range: LiveRange, reg: Int)
+
+type BankScanState(
+  active: List[ActiveItem],
+  locations: Map[Int, Location],
+  used_callee: Set[Int],
+  next_spill: Int,
+)
+
+fn find_free_reg(pool: List[Int], active: List[ActiveItem]) -> Option[Int] {
+  List.find(pool, |r| List.any(active, |item| item.reg == r) == False)
+}
+
+fn contains_int(xs: List[Int], target: Int) -> Bool {
+  List.any(xs, |x| x == target)
+}
+
+fn insert_active_sorted(active: List[ActiveItem], item: ActiveItem) -> List[ActiveItem] {
+  List.sort_by(
+    [item, ..active],
+    |a, b| Ord.compare(a.range.end, b.range.end) match {
+      Ordering.Equal -> Ord.compare(a.range.val, b.range.val)
+      other          -> other
+    },
+  )
+}
+
+fn make_reg_loc(ty: Ty, reg: Int) -> Location {
+  ty match {
+    Ty.Int     -> Location.Reg(reg)
+    Ty.Float   -> Location.FReg(reg)
+    Ty.Float32 -> Location.FReg(reg)
+    Ty.Vec2    -> Location.VReg(reg)
+    Ty.Vec4    -> Location.VReg(reg)
+  }
+}
+
+fn add_hint(m: Map[Int, List[Int]], a: Int, b: Int) -> Map[Int, List[Int]] {
+  if a == b {
+    m
+  } else {
+    cur_a = Map.get(m, a) |> Option.or([])
+    cur_b = Map.get(m, b) |> Option.or([])
+    m1 = Map.insert(m, a, [b, ..cur_a])
+    Map.insert(m1, b, [a, ..cur_b])
+  }
+}
+
+# Register coalescing hints: connect block parameters with edge arguments and Copy operands
+# so loop-carried values stay in the same physical register (eliminating per-iteration MOVs).
+fn collect_coalesce_hints(func: Func) -> Map[Int, List[Int]] {
+  block_map = List.fold(func.blocks, Map.empty(), |m, b| Map.insert(m, b.id, b))
+  List.fold(func.blocks, Map.empty(), |m0, block| {
+    m1 = List.fold(block.insts, m0, |acc, inst| {
+      inst.op match {
+        Op.Copy(src)                     -> add_hint(acc, inst.dst, src)
+        Op.VFma(acc: a, lhs: _, rhs: _)  -> add_hint(acc, inst.dst, a)
+        Op.V4Fma(acc: a, lhs: _, rhs: _) -> add_hint(acc, inst.dst, a)
+        Op.VAdd(a, _)                    -> add_hint(acc, inst.dst, a)
+        Op.VMin(a, _)                    -> add_hint(acc, inst.dst, a)
+        Op.VSubI64(a, _)                 -> add_hint(acc, inst.dst, a)
+        Op.V4Add(a, _)                   -> add_hint(acc, inst.dst, a)
+        Op.V4Min(a, _)                   -> add_hint(acc, inst.dst, a)
+        Op.V4SubI32(a, _)                -> add_hint(acc, inst.dst, a)
+        Op.AddImm(a, _)                  -> add_hint(acc, inst.dst, a)
+        Op.SubImm(a, _)                  -> add_hint(acc, inst.dst, a)
+        _                                -> acc
+      }
+    })
+    edges = outgoing_edges(block.term)
+    List.fold(edges, m1, |acc, edge| {
+      (target, args) = edge
+      Map.get(block_map, target) match {
+        None -> acc
+        Some(tb) -> List.fold(List.zip(tb.params, args), acc, |h, pair| {
+          (param, arg_v) = pair
+          add_hint(h, param.id, arg_v)
+        })
+      }
+    })
+  })
+}
+
+fn loc_reg_num(loc: Location) -> Option[Int] {
+  loc match {
+    Location.Reg(r)   -> Some(r)
+    Location.FReg(r)  -> Some(r)
+    Location.VReg(r)  -> Some(r)
+    Location.Stack(_) -> None
+  }
+}
+
+fn find_coalesced_reg(
+  val: Int,
+  pool: List[Int],
+  active: List[ActiveItem],
+  hints: Map[Int, List[Int]],
+  locations: Map[Int, Location],
+) -> Option[Int] {
+  peers = Map.get(hints, val) |> Option.or([])
+  List.filter_map(peers, |peer| {
+    Map.get(locations, peer) match {
+      None -> None
+      Some(loc) -> {
+        loc_reg_num(loc) match {
+          None -> None
+          Some(r) -> {
+            if contains_int(pool, r) && List.any(active, |item| item.reg == r) == False {
+              Some(r)
+            } else {
+              None
+            }
+          }
+        }
+      }
+    }
+  }) |> List.head
+}
+
+fn allocate_one_in_bank(
+  caller_pool: List[Int],
+  callee_pool: List[Int],
+  hints: Map[Int, List[Int]],
+  state: BankScanState,
+  range: LiveRange,
+) -> BankScanState {
+  active1 = List.filter(state.active, |item| item.range.end > range.start)
+  pool = if range.crosses_call {
+    callee_pool
+  } else {
+    List.append(caller_pool, callee_pool)
+  }
+  chosen = find_coalesced_reg(range.val, pool, active1, hints, state.locations) match {
+    Some(r) -> Some(r)
+    None    -> find_free_reg(pool, active1)
+  }
+  chosen match {
+    Some(reg) -> {
+      used_callee1 = if contains_int(callee_pool, reg) {
+        Set.insert(state.used_callee, reg)
+      } else {
+        state.used_callee
+      }
+      BankScanState(
+        active: insert_active_sorted(active1, ActiveItem(range:, reg:)),
+        locations: Map.insert(state.locations, range.val, make_reg_loc(range.ty, reg)),
+        used_callee: used_callee1,
+        next_spill: state.next_spill,
+      )
+    }
+    None -> {
+      eligible = List.filter(
+        active1,
+        |item| if range.crosses_call { contains_int(callee_pool, item.reg) } else { True },
+      )
+      List.last(eligible) match {
+        Some(victim) -> {
+          if victim.range.end > range.end {
+            slot = state.next_spill
+            remaining = List.filter(active1, |item| item.range.val != victim.range.val)
+            locs1 = Map.insert(state.locations, victim.range.val, Location.Stack(slot))
+            locs2 = Map.insert(locs1, range.val, make_reg_loc(range.ty, victim.reg))
+            used_callee1 = if contains_int(callee_pool, victim.reg) {
+              Set.insert(state.used_callee, victim.reg)
+            } else {
+              state.used_callee
+            }
+            BankScanState(
+              active: insert_active_sorted(remaining, ActiveItem(range:, reg: victim.reg)),
+              locations: locs2,
+              used_callee: used_callee1,
+              next_spill: slot + 1,
+            )
+          } else {
+            slot = state.next_spill
+            BankScanState(
+              active: active1,
+              locations: Map.insert(state.locations, range.val, Location.Stack(slot)),
+              used_callee: state.used_callee,
+              next_spill: slot + 1,
+            )
+          }
+        }
+        None -> {
+          slot = state.next_spill
+          BankScanState(
+            active: active1,
+            locations: Map.insert(state.locations, range.val, Location.Stack(slot)),
+            used_callee: state.used_callee,
+            next_spill: slot + 1,
+          )
+        }
+      }
+    }
+  }
+}
+
+pub fn allocate_with_config(func: Func, config: AllocConfig) -> RegAllocResult {
+  val_types = collect_val_types(func)
+  ranges = build_live_ranges(func, val_types)
+  hints = collect_coalesce_hints(func)
+  i64_ranges = List.filter(ranges, |r| r.ty == Ty.Int)
+  fp_ranges = List.filter(ranges, |r| r.ty != Ty.Int)
+
+  gpr_state = List.fold(
+    i64_ranges,
+    BankScanState(active: [], locations: Map.empty(), used_callee: Set.empty(), next_spill: 0),
+    |st, r| allocate_one_in_bank(config.caller_regs, config.callee_regs, hints, st, r),
+  )
+
+  fpr_state = List.fold(
+    fp_ranges,
+    BankScanState(
+      active: [],
+      locations: gpr_state.locations,
+      used_callee: Set.empty(),
+      next_spill: gpr_state.next_spill,
+    ),
+    |st, r| allocate_one_in_bank(config.caller_fregs, config.callee_fregs, hints, st, r),
+  )
+
+  RegAllocResult(
+    ranges:,
+    val_types:,
+    locations: fpr_state.locations,
+    used_callee_regs: Set.to_list(gpr_state.used_callee),
+    used_callee_fregs: Set.to_list(fpr_state.used_callee),
+    spill_slots: fpr_state.next_spill,
+  )
+}
+
+pub fn allocate(func: Func) -> RegAllocResult {
+  allocate_with_config(func, default_arm64_config())
+}
+
+pub fn format_location(loc: Location) -> String {
+  loc match {
+    Location.Reg(r)   -> "x#{Int.to_string(r)}"
+    Location.FReg(r)  -> "d#{Int.to_string(r)}"
+    Location.VReg(r)  -> "v#{Int.to_string(r)}"
+    Location.Stack(s) -> "stack[#{Int.to_string(s)}]"
+  }
+}
+
+pub fn format_result(func_name: String, res: RegAllocResult) -> String {
+  gprs = List.join(List.map(res.used_callee_regs, |r| "x#{Int.to_string(r)}"), ",")
+  fprs = List.join(List.map(res.used_callee_fregs, |r| "d#{Int.to_string(r)}"), ",")
+  header = "alloc @#{func_name} (callee_gpr=#{gprs}, callee_fpr=#{fprs}, spill_slots=#{Int.to_string(res.spill_slots)}):"
+  lines = List.map(res.ranges, |r| {
+    loc_str = Map.get(res.locations, r.val) match {
+      None      -> "unassigned"
+      Some(loc) -> format_location(loc)
+    }
+    call_tag = if r.crosses_call { " [crosses_call]" } else { "" }
+    "  v#{Int.to_string(r.val)}:#{Ir.format_ty(r.ty)} [#{Int.to_string(r.start)}..#{Int.to_string(r.end)}]#{call_tag} -> #{loc_str}"
+  })
+  List.join([header, ..lines], "\n")
+}

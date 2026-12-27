@@ -1,0 +1,94 @@
+# Pure-Emela AArch64 machine-code compiler library (`x/lowir`).
+#
+# Compiles idiomatic Emela kernel source (`.emel`) or SSA IR (`Ir.Module`) directly to:
+# - AArch64 assembly text (`compile_to_asm`)
+# - AArch64 Mach-O relocatable object bytes (`compile_to_macho_object`, zero C / zero assembler)
+# - Signed standalone Darwin arm64 `MH_EXECUTE` bytes (`compile_to_standalone_exec`, zero linker / zero codesign)
+#
+# Every function in this package is 100% pure and runs identically on `js`, `wasm`, and `native`.
+
+import Arm64
+import Encode.{EncodeError}
+import Frontend.{FrontendError}
+import Ir.{Module}
+import Lower
+import Macho.{MachoError}
+import Opt
+import Regalloc.{AllocConfig}
+import Std.Bytes.{Bytes}
+import Verify.{VerifyError}
+
+pub error LowirError(stage: String, message: String) derive Show
+
+pub type CompileOptions(optimize: Bool, alloc_config: AllocConfig)
+
+pub fn default_options() -> CompileOptions {
+  CompileOptions(optimize: True, alloc_config: Regalloc.default_arm64_config())
+}
+
+pub fn parse_source(src: String) -> Module fails LowirError {
+  Frontend.compile_source(src) escape {
+    FrontendError(message:) -> fail LowirError(stage: "frontend", message:)
+  }
+}
+
+pub fn verify_and_optimize(raw_mod: Module, optimize: Bool) -> Module fails LowirError {
+  Verify.verify_module(raw_mod) escape {
+    VerifyError(func_name:, message:) -> fail LowirError(
+      stage: "verify",
+      message: "@#{func_name}: #{message}",
+    )
+  }
+  if optimize { Opt.optimize_module(raw_mod) } else { raw_mod }
+}
+
+pub fn compile_module_to_asm(raw_mod: Module, opts: CompileOptions) -> String fails LowirError {
+  work_mod = verify_and_optimize(raw_mod, opts.optimize)
+  arm_funcs = Lower.compile_module_with_config(work_mod, opts.alloc_config)
+  Arm64.emit_module_asm(arm_funcs)
+}
+
+pub fn compile_module_to_macho_object(raw_mod: Module, opts: CompileOptions) -> Bytes
+  fails LowirError {
+  work_mod = verify_and_optimize(raw_mod, opts.optimize)
+  arm_funcs = Lower.compile_module_with_config(work_mod, opts.alloc_config)
+  enc = Encode.encode_module(arm_funcs) escape {
+    EncodeError(func_name:, message:) -> fail LowirError(
+      stage: "encode",
+      message: "@#{func_name}: #{message}",
+    )
+  }
+  Macho.emit_object(enc) escape {
+    MachoError(message:) -> fail LowirError(stage: "macho", message:)
+  }
+}
+
+pub fn compile_module_to_standalone_exec(
+  raw_mod: Module,
+  entry: String,
+  opts: CompileOptions,
+) -> Bytes fails LowirError {
+  work_mod = verify_and_optimize(raw_mod, opts.optimize)
+  arm_funcs = Lower.compile_module_with_config(work_mod, opts.alloc_config)
+  enc = Encode.encode_module(arm_funcs) escape {
+    EncodeError(func_name:, message:) -> fail LowirError(
+      stage: "encode",
+      message: "@#{func_name}: #{message}",
+    )
+  }
+  Macho.emit_executable(enc, entry) escape {
+    MachoError(message:) -> fail LowirError(stage: "macho", message:)
+  }
+}
+
+pub fn compile_to_asm(src: String) -> String fails LowirError {
+  compile_module_to_asm(parse_source(src), default_options())
+}
+
+pub fn compile_to_macho_object(src: String) -> Bytes fails LowirError {
+  compile_module_to_macho_object(parse_source(src), default_options())
+}
+
+pub fn compile_to_standalone_exec(src: String, entry: String) -> Bytes fails LowirError {
+  compile_module_to_standalone_exec(parse_source(src), entry, default_options())
+}

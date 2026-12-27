@@ -1,0 +1,234 @@
+# Sample typed SSA IR programs (I64 + F64 + 24-byte packed point cloud kernels).
+
+import Ir.{Block, Func, Inst, Module, Op, Param, Term, Ty, i64_param, inst_f64, inst_i64}
+
+fn c(n: Int) -> Op {
+  Op.Const(Int64.from_int(n))
+}
+
+pub fn sum_to_n_func() -> Func {
+  Func(
+    name: "sum_to_n",
+    params: [i64_param(0)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(
+        id: 0,
+        params: [],
+        insts: [inst_i64(1, c(0)), inst_i64(2, c(1))],
+        term: Term.Jump(target: 1, args: [2, 1]),
+      ),
+      Block(
+        id: 1,
+        params: [i64_param(3), i64_param(4)],
+        insts: [inst_i64(5, Op.Le(3, 0))],
+        term: Term.Branch(cond: 5, then_target: 2, then_args: [], else_target: 3, else_args: []),
+      ),
+      Block(
+        id: 2,
+        params: [],
+        insts: [inst_i64(6, Op.Add(4, 3)), inst_i64(7, c(1)), inst_i64(8, Op.Add(3, 7))],
+        term: Term.Jump(target: 1, args: [8, 6]),
+      ),
+      Block(id: 3, params: [], insts: [], term: Term.Ret(4)),
+    ],
+  )
+}
+
+pub fn fib_func() -> Func {
+  Func(
+    name: "fib",
+    params: [i64_param(0)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(
+        id: 0,
+        params: [],
+        insts: [inst_i64(1, c(2)), inst_i64(2, Op.Lt(0, 1))],
+        term: Term.Branch(cond: 2, then_target: 1, then_args: [], else_target: 2, else_args: []),
+      ),
+      Block(id: 1, params: [], insts: [], term: Term.Ret(0)),
+      Block(
+        id: 2,
+        params: [],
+        insts: [
+          inst_i64(3, c(1)),
+          inst_i64(4, Op.Sub(0, 3)),
+          inst_i64(5, Op.Call(callee: "fib", args: [4])),
+          inst_i64(6, c(2)),
+          inst_i64(7, Op.Sub(0, 6)),
+          inst_i64(8, Op.Call(callee: "fib", args: [7])),
+          inst_i64(9, Op.Add(5, 8)),
+        ],
+        term: Term.Ret(9),
+      ),
+    ],
+  )
+}
+
+pub fn gcd_func() -> Func {
+  Func(
+    name: "gcd",
+    params: [i64_param(0), i64_param(1)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(id: 0, params: [], insts: [], term: Term.Jump(target: 1, args: [0, 1])),
+      Block(
+        id: 1,
+        params: [i64_param(2), i64_param(3)],
+        insts: [inst_i64(4, c(0)), inst_i64(5, Op.Eq(3, 4))],
+        term: Term.Branch(cond: 5, then_target: 2, then_args: [], else_target: 3, else_args: []),
+      ),
+      Block(id: 2, params: [], insts: [], term: Term.Ret(2)),
+      Block(
+        id: 3,
+        params: [],
+        insts: [inst_i64(6, Op.Rem(2, 3))],
+        term: Term.Jump(target: 1, args: [3, 6]),
+      ),
+    ],
+  )
+}
+
+pub fn const_fold_func() -> Func {
+  Func(
+    name: "const_fold",
+    params: [i64_param(0)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(
+        id: 0,
+        params: [],
+        insts: [
+          inst_i64(1, c(6)),
+          inst_i64(2, c(7)),
+          inst_i64(3, Op.Mul(1, 2)),
+          inst_i64(4, c(0)),
+          inst_i64(5, Op.Add(0, 4)),
+          inst_i64(6, c(1)),
+          inst_i64(7, Op.Mul(5, 6)),
+          inst_i64(8, Op.Add(7, 3)),
+          inst_i64(9, Op.Sub(0, 0)),
+          inst_i64(10, Op.Gt(3, 1)),
+        ],
+        term: Term.Branch(cond: 10, then_target: 1, then_args: [8], else_target: 2, else_args: [9]),
+      ),
+      Block(id: 1, params: [i64_param(11)], insts: [], term: Term.Ret(11)),
+      Block(
+        id: 2,
+        params: [i64_param(12)],
+        insts: [inst_i64(13, c(999)), inst_i64(14, Op.Add(12, 13))],
+        term: Term.Ret(14),
+      ),
+    ],
+  )
+}
+
+pub fn spill_stress_func() -> Func {
+  Func(
+    name: "spill_stress",
+    params: [i64_param(0), i64_param(1)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(
+        id: 0,
+        params: [],
+        insts: [
+          inst_i64(2, Op.Add(0, 1)),
+          inst_i64(3, Op.Add(2, 1)),
+          inst_i64(4, Op.Add(3, 1)),
+          inst_i64(5, Op.Add(4, 1)),
+          inst_i64(6, Op.Add(5, 1)),
+          inst_i64(7, Op.Add(6, 1)),
+          inst_i64(8, Op.Add(7, 1)),
+          inst_i64(9, Op.Add(8, 1)),
+          inst_i64(10, Op.Add(9, 1)),
+          inst_i64(11, Op.Add(10, 1)),
+          inst_i64(12, Op.Add(11, 1)),
+          inst_i64(13, Op.Add(12, 1)),
+          inst_i64(14, Op.Add(13, 1)),
+          inst_i64(15, Op.Add(14, 1)),
+          inst_i64(16, Op.Add(15, 1)),
+          inst_i64(17, Op.Add(16, 1)),
+          inst_i64(18, Op.Add(17, 1)),
+          inst_i64(19, Op.Add(18, 1)),
+          inst_i64(20, Op.Sub(0, 1)),
+          inst_i64(21, Op.Mul(0, 1)),
+          inst_i64(30, Op.Add(2, 3)),
+          inst_i64(31, Op.Add(30, 4)),
+          inst_i64(32, Op.Add(31, 5)),
+          inst_i64(33, Op.Add(32, 6)),
+          inst_i64(34, Op.Add(33, 7)),
+          inst_i64(35, Op.Add(34, 8)),
+          inst_i64(36, Op.Add(35, 9)),
+          inst_i64(37, Op.Add(36, 10)),
+          inst_i64(38, Op.Add(37, 11)),
+          inst_i64(39, Op.Add(38, 12)),
+          inst_i64(40, Op.Add(39, 13)),
+          inst_i64(41, Op.Add(40, 14)),
+          inst_i64(42, Op.Add(41, 15)),
+          inst_i64(43, Op.Add(42, 16)),
+          inst_i64(44, Op.Add(43, 17)),
+          inst_i64(45, Op.Add(44, 18)),
+          inst_i64(46, Op.Add(45, 19)),
+          inst_i64(47, Op.Add(46, 20)),
+          inst_i64(48, Op.Add(47, 21)),
+        ],
+        term: Term.Ret(48),
+      ),
+    ],
+  )
+}
+
+pub fn swap_loop_func() -> Func {
+  Func(
+    name: "swap_loop",
+    params: [i64_param(0), i64_param(1), i64_param(2)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(id: 0, params: [], insts: [], term: Term.Jump(target: 1, args: [0, 1, 2])),
+      Block(
+        id: 1,
+        params: [i64_param(3), i64_param(4), i64_param(5)],
+        insts: [inst_i64(6, c(0)), inst_i64(7, Op.Gt(5, 6))],
+        term: Term.Branch(cond: 7, then_target: 2, then_args: [], else_target: 3, else_args: []),
+      ),
+      Block(
+        id: 2,
+        params: [],
+        insts: [inst_i64(8, c(1)), inst_i64(9, Op.Sub(5, 8))],
+        term: Term.Jump(target: 1, args: [4, 3, 9]),
+      ),
+      Block(
+        id: 3,
+        params: [],
+        insts: [inst_i64(10, c(1000)), inst_i64(11, Op.Mul(3, 10)), inst_i64(12, Op.Add(11, 4))],
+        term: Term.Ret(12),
+      ),
+    ],
+  )
+}
+
+pub fn get_sample(name: String) -> Option[Module] {
+  name match {
+    "sum_to_n" -> Some(Module(funcs: [sum_to_n_func()]))
+    "fib" -> Some(Module(funcs: [fib_func()]))
+    "gcd" -> Some(Module(funcs: [gcd_func()]))
+    "const_fold" -> Some(Module(funcs: [const_fold_func()]))
+    "spill_stress" -> Some(Module(funcs: [spill_stress_func()]))
+    "swap_loop" -> Some(Module(funcs: [swap_loop_func()]))
+    "all" -> Some(
+      Module(
+        funcs: [
+          sum_to_n_func(),
+          fib_func(),
+          gcd_func(),
+          const_fold_func(),
+          spill_stress_func(),
+          swap_loop_func(),
+        ],
+      ),
+    )
+    _     -> None
+  }
+}

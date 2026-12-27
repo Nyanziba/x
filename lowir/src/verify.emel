@@ -1,0 +1,161 @@
+# Structural and SSA invariant verifier for typed lowir (I64 + F64).
+
+import Ir.{Block, Func, Inst, Module, Param, Term, Ty}
+import Std.Map.{Map}
+
+pub error VerifyError(func_name: String, message: String) derive Eq, Show
+
+fn check_unique_def(func_name: String, defined: Map[Int, Ty], v: Int, ty: Ty) -> Map[Int, Ty]
+  fails VerifyError {
+  if Map.contains(defined, v) {
+    fail VerifyError(func_name:, message: "duplicate SSA definition for v#{Int.to_string(v)}")
+  } else {
+    Map.insert(defined, v, ty)
+  }
+}
+
+fn collect_all_defs(func: Func) -> Map[Int, Ty] fails VerifyError {
+  after_params = List.fold(
+    func.params,
+    Map.empty(),
+    |acc, p| check_unique_def(func.name, acc, p.id, p.ty),
+  )
+  List.fold(func.blocks, after_params, |acc, block| {
+    after_bparams = List.fold(block.params, acc, |m, p| check_unique_def(func.name, m, p.id, p.ty))
+    List.fold(
+      block.insts,
+      after_bparams,
+      |m, inst| if Ir.is_store_op(inst.op) {
+        m
+      } else {
+        check_unique_def(func.name, m, inst.dst, inst.ty)
+      },
+    )
+  })
+}
+
+fn collect_block_param_types(func: Func) -> Map[Int, List[Ty]] fails VerifyError {
+  List.fold(
+    func.blocks,
+    Map.empty(),
+    |acc, block| if Map.contains(acc, block.id) {
+      fail VerifyError(
+        func_name: func.name,
+        message: "duplicate block id b#{Int.to_string(block.id)}",
+      )
+    } else {
+      Map.insert(acc, block.id, List.map(block.params, |p| p.ty))
+    },
+  )
+}
+
+fn check_edge(
+  func_name: String,
+  block_params: Map[Int, List[Ty]],
+  all_defs: Map[Int, Ty],
+  entry_id: Int,
+  target: Int,
+  args: List[Int],
+) -> () fails VerifyError {
+  if target == entry_id {
+    fail VerifyError(
+      func_name:,
+      message: "branch to entry block b#{Int.to_string(entry_id)} is forbidden",
+    )
+  }
+  Map.get(block_params, target) match {
+    None -> {
+      fail VerifyError(func_name:, message: "jump to unknown block b#{Int.to_string(target)}")
+    }
+    Some(expected_tys) -> {
+      actual = List.length(args)
+      expected = List.length(expected_tys)
+      if actual != expected {
+        fail VerifyError(
+          func_name:,
+          message: "block b#{Int.to_string(target)} expects #{Int.to_string(expected)} args, got #{Int.to_string(actual)}",
+        )
+      }
+      List.each(List.zip(expected_tys, args), |pair| {
+        (exp_ty, arg_v) = pair
+        Map.get(all_defs, arg_v) match {
+          None -> ()
+          Some(act_ty) -> {
+            if act_ty != exp_ty {
+              fail VerifyError(
+                func_name:,
+                message: "edge arg v#{Int.to_string(arg_v)} has type #{Ir.format_ty(act_ty)}, expected #{Ir.format_ty(exp_ty)}",
+              )
+            }
+          }
+        }
+      })
+    }
+  }
+}
+
+fn check_uses_defined(func_name: String, all_defs: Map[Int, Ty], uses: List[Int]) -> ()
+  fails VerifyError {
+  List.each(
+    uses,
+    |u| if Map.contains(all_defs, u) {
+      ()
+    } else {
+      fail VerifyError(func_name:, message: "use of undefined value v#{Int.to_string(u)}")
+    },
+  )
+}
+
+pub fn verify_func(func: Func) -> () fails VerifyError {
+  i64_params = List.length(List.filter(func.params, |p| p.ty == Ty.Int))
+  f64_params = List.length(List.filter(func.params, |p| p.ty != Ty.Int))
+  if i64_params > 8 || f64_params > 8 {
+    fail VerifyError(
+      func_name: func.name,
+      message: "more than 8 integer or 8 float parameters are not yet supported in AAPCS64 lowering",
+    )
+  }
+  entry = List.head(func.blocks) match {
+    None    -> fail VerifyError(func_name: func.name, message: "function has no basic blocks")
+    Some(b) -> b
+  }
+  if List.is_empty(entry.params) == False {
+    fail VerifyError(
+      func_name: func.name,
+      message: "entry block b#{Int.to_string(entry.id)} must have empty block params (use Func.params)",
+    )
+  }
+  all_defs = collect_all_defs(func)
+  block_params = collect_block_param_types(func)
+  List.each(func.blocks, |block| {
+    List.each(block.insts, |inst| check_uses_defined(func.name, all_defs, Ir.op_uses(inst.op)))
+    check_uses_defined(func.name, all_defs, Ir.term_uses(block.term))
+    block.term match {
+      Term.Jump(target:, args:) -> {
+        check_edge(func.name, block_params, all_defs, entry.id, target, args)
+      }
+      Term.Branch(cond: _, then_target:, then_args:, else_target:, else_args:) -> {
+        check_edge(func.name, block_params, all_defs, entry.id, then_target, then_args)
+        check_edge(func.name, block_params, all_defs, entry.id, else_target, else_args)
+      }
+      Term.Ret(v) -> {
+        Map.get(all_defs, v) match {
+          Some(t) -> {
+            if t != func.ret_ty {
+              fail VerifyError(
+                func_name: func.name,
+                message: "ret v#{Int.to_string(v)} has type #{Ir.format_ty(t)}, expected #{Ir.format_ty(func.ret_ty)}",
+              )
+            }
+          }
+          None -> ()
+        }
+      }
+      Term.Ret2(_, _) -> ()
+    }
+  })
+}
+
+pub fn verify_module(m: Module) -> () fails VerifyError {
+  List.each(m.funcs, verify_func)
+}

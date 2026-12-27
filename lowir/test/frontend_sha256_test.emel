@@ -1,0 +1,197 @@
+import Arm64.{Arm64Inst, Cond}
+import Encode.{EncodeError}
+import Frontend.{FrontendError}
+import Lower
+import Macho.{MachoError}
+import Opt
+import Sha256
+import Std.Bytes.{Bytes}
+import Std.Map.{Map}
+import Verify.{VerifyError}
+
+fn enc_word(inst: Arm64Inst) -> Int64 {
+  r = Encode.encode_single_inst("t", inst, 0, Map.empty()) escape {
+    EncodeError(..) -> None
+  }
+  r match {
+    Some((w, _)) -> w
+    None         -> -1
+  }
+}
+
+@test
+fn sha256_matches_fips_180_4_test_vectors() {
+  # SHA-256("")
+  h_empty = Bytes.to_hex(Sha256.digest_bytes(Bytes.empty()))
+  assert h_empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  # SHA-256("abc")
+  h_abc = Bytes.to_hex(Sha256.digest_bytes(Bytes.encode_utf8("abc")))
+  assert h_abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  # SHA-256 of 56-byte boundary message ("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+  msg56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+  h_56 = Bytes.to_hex(Sha256.digest_bytes(Bytes.encode_utf8(msg56)))
+  assert h_56 == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+@test
+fn float_to_ieee754_bits_encodes_exact_binary64() {
+  assert Frontend.float_to_ieee754_bits(0.0) == 0
+  # 1.0 = 0x3FF0_0000_0000_0000
+  assert Frontend.float_to_ieee754_bits(1.0) == 0x3FF0_0000_0000_0000
+  # 0.5 = 0x3FE0_0000_0000_0000
+  assert Frontend.float_to_ieee754_bits(0.5) == 0x3FE0_0000_0000_0000
+  # -2.5 = 0xC004_0000_0000_0000
+  assert Frontend.float_to_ieee754_bits(-2.5)
+    == Int64.bit_or(Int64.shift_left(1, by: 63), 0x4004_0000_0000_0000)
+  # binary32 exact checks: 0.0 -> 0, 1.0 -> 0x3F800000, -2.5 -> 0xC0200000
+  assert Frontend.float_to_ieee754_f32_bits(0.0) == 0
+  assert Frontend.float_to_ieee754_f32_bits(1.0) == 0x3F80_0000
+  assert Frontend.float_to_ieee754_f32_bits(-2.5) == 0xC020_0000
+}
+
+@test
+fn encodes_aarch64_fp_fma_memory_and_svc_instructions() {
+  # FADD d0, d1, d2 == 0x1E622820
+  assert enc_word(Arm64Inst.FAddReg(dst: 0, lhs: 1, rhs: 2)) == 0x1E62_2820
+  # FMUL d3, d4, d5 == 0x1E650883
+  assert enc_word(Arm64Inst.FMulReg(dst: 3, lhs: 4, rhs: 5)) == 0x1E65_0883
+  # FMADD d0, d1, d2, d3 == 0x1F420C20
+  assert enc_word(Arm64Inst.FMAddReg(dst: 0, mul_lhs: 1, mul_rhs: 2, acc: 3)) == 0x1F42_0C20
+  # FSQRT d0, d1 == 0x1E61C020
+  assert enc_word(Arm64Inst.FSqrtReg(dst: 0, src: 1)) == 0x1E61_C020
+  # FMOV d0, x16 == 0x9E670200
+  assert enc_word(Arm64Inst.FMovFromGpr(dst: 0, src: 16)) == 0x9E67_0200
+  # LDR d16, [x9, #16] == 0xFD400930
+  assert enc_word(Arm64Inst.FLdrOffset(dst: 16, base: 9, offset: 16)) == 0xFD40_0930
+  # STR d16, [x9, #8] == 0xFD000530
+  assert enc_word(Arm64Inst.FStrOffset(src: 16, base: 9, offset: 8)) == 0xFD00_0530
+  # SCVTF d0, x9 == 0x9E620120
+  assert enc_word(Arm64Inst.ScvtfReg(dst: 0, src: 9)) == 0x9E62_0120
+  # FCVTZS x9, d0 == 0x9E780009
+  assert enc_word(Arm64Inst.FcvtzsReg(dst: 9, src: 0)) == 0x9E78_0009
+  # FCMP d0, d1 == 0x1E612000
+  assert enc_word(Arm64Inst.FCmpReg(lhs: 0, rhs: 1)) == 0x1E61_2000
+  # CSET x9, ls (inv=hi=8) == 0x9A9F87E9
+  assert enc_word(Arm64Inst.Cset(dst: 9, cond: Cond.Ls)) == 0x9A9F_87E9
+  # SVC #0x80 == 0xD4001001
+  assert enc_word(Arm64Inst.Svc(imm16: 0x80)) == 0xD400_1001
+  # FRINTM d0, d1 == 0x1E654020
+  assert enc_word(Arm64Inst.FrintmReg(dst: 0, src: 1)) == 0x1E65_4020
+  # CSEL x0, x1, x2, ls == 0x9A829020
+  assert enc_word(Arm64Inst.Csel(dst: 0, lhs: 1, rhs: 2, cond: Cond.Ls)) == 0x9A82_9020
+  # CSINC x0, x1, x2, hi == 0x9A828420
+  assert enc_word(Arm64Inst.Csinc(dst: 0, lhs: 1, rhs: 2, cond: Cond.Hi)) == 0x9A82_8420
+  # Indexed loads/stores [x1, x2, lsl #3]
+  assert enc_word(Arm64Inst.FLdrIdx(dst: 0, base: 1, idx: 2)) == 0xFC62_7820
+  assert enc_word(Arm64Inst.FStrIdx(src: 0, base: 1, idx: 2)) == 0xFC22_7820
+  assert enc_word(Arm64Inst.LdrIdx(dst: 0, base: 1, idx: 2)) == 0xF862_7820
+  assert enc_word(Arm64Inst.StrIdx(src: 0, base: 1, idx: 2)) == 0xF822_7820
+  # NEON 128-bit SIMD (V.2D / Q-registers)
+  assert enc_word(Arm64Inst.VLdrOffset(dst: 0, base: 1, offset: 16)) == 0x3DC0_0420
+  assert enc_word(Arm64Inst.VStrOffset(src: 0, base: 1, offset: 16)) == 0x3D80_0420
+  assert enc_word(Arm64Inst.VMovReg(dst: 0, src: 1)) == 0x4EA1_1C20
+  assert enc_word(Arm64Inst.VDup2d(dst: 0, src: 1)) == 0x4E08_0420
+  assert enc_word(Arm64Inst.VFAdd2d(dst: 0, lhs: 1, rhs: 2)) == 0x4E62_D420
+  assert enc_word(Arm64Inst.VFSub2d(dst: 0, lhs: 1, rhs: 2)) == 0x4EE2_D420
+  assert enc_word(Arm64Inst.VFMul2d(dst: 0, lhs: 1, rhs: 2)) == 0x6E62_DC20
+  assert enc_word(Arm64Inst.VFMla2d(dst: 0, lhs: 1, rhs: 2)) == 0x4E62_CC20
+  assert enc_word(Arm64Inst.VFAddp2d(dst: 0, src: 1)) == 0x7E70_D820
+  assert enc_word(Arm64Inst.VZip12d(dst: 0, lhs: 1, rhs: 2)) == 0x4EC2_3820
+  assert enc_word(Arm64Inst.VExtHi(dst: 0, src: 1)) == 0x6E01_4020
+  # LD3.2D, ST3.2D, FCMGE.2D, SUB.2D, ADD.2D, ADDP.2D, FMOV X,D, FDIV.2D, FRINTM.2D
+  assert enc_word(Arm64Inst.VLd32d(reg0: 20, base: 9)) == 0x4C40_4D34
+  assert enc_word(Arm64Inst.VSt32d(reg0: 20, base: 10)) == 0x4C00_4D54
+  assert enc_word(Arm64Inst.VFCmge2d(dst: 20, lhs: 7, rhs: 21)) == 0x6E75_E4F4
+  assert enc_word(Arm64Inst.VSubI642d(dst: 16, lhs: 16, rhs: 20)) == 0x6EF4_8610
+  assert enc_word(Arm64Inst.VAddI642d(dst: 16, lhs: 16, rhs: 17)) == 0x4EF1_8610
+  assert enc_word(Arm64Inst.VAddpI642d(dst: 4, src: 16)) == 0x5EF1_BA04
+  assert enc_word(Arm64Inst.FMovToGpr(dst: 8, src: 4)) == 0x9E66_0088
+  assert enc_word(Arm64Inst.VFDiv2d(dst: 20, lhs: 21, rhs: 22)) == 0x6E76_FEB4
+  assert enc_word(Arm64Inst.VFrintm2d(dst: 20, src: 21)) == 0x4E61_9AB4
+  # FCCMP d17, d1, #2, ge == 0x1E61A622; FCCMP d16, d0, #8, ls == 0x1E609608
+  assert enc_word(Arm64Inst.FCcmpReg(lhs: 17, rhs: 1, nzcv: 2, cond: Cond.Ge)) == 0x1E61_A622
+  assert enc_word(Arm64Inst.FCcmpReg(lhs: 16, rhs: 0, nzcv: 8, cond: Cond.Ls)) == 0x1E60_9608
+  # MADD, SXTW, LSL #imm, post-index LD3.2D/ST3.2D #48
+  assert enc_word(Arm64Inst.MaddReg(dst: 0, mul_lhs: 1, mul_rhs: 2, acc: 3)) == 0x9B02_0C20
+  assert enc_word(Arm64Inst.SxtwReg(dst: 0, src: 1)) == 0x9340_7C20
+  assert enc_word(Arm64Inst.LslImm(dst: 0, src: 1, shift: 5)) == 0xD37B_E820
+  assert enc_word(Arm64Inst.VLd32dPost48(reg0: 20, base: 9)) == 0x4CDF_4D34
+  assert enc_word(Arm64Inst.VSt32dPost48(reg0: 20, base: 10)) == 0x4C9F_4D54
+  # PRFM, FMINNM, NEON 4S (PointXYZ f32), LD4.4S/ST4.4S, scalar f32/i32
+  assert enc_word(Arm64Inst.PrfmPstl1(base: 9)) == 0xF980_0130
+  assert enc_word(Arm64Inst.PrfmPldl1(base: 9)) == 0xF980_0120
+  assert enc_word(Arm64Inst.VFMin2d(dst: 0, lhs: 1, rhs: 2)) == 0x4EE2_C420
+  assert enc_word(Arm64Inst.FMinReg(dst: 0, lhs: 1, rhs: 2)) == 0x1E62_7820
+  assert enc_word(Arm64Inst.VLd44s(reg0: 0, base: 9)) == 0x4C40_0920
+  assert enc_word(Arm64Inst.VSt44s(reg0: 0, base: 10)) == 0x4C00_0940
+  assert enc_word(Arm64Inst.VLd44sPost64(reg0: 4, base: 9)) == 0x4CDF_0924
+  assert enc_word(Arm64Inst.VSt44sPost64(reg0: 4, base: 10)) == 0x4C9F_0944
+  assert enc_word(Arm64Inst.VDup4s(dst: 0, src: 1)) == 0x4E04_0420
+  assert enc_word(Arm64Inst.VFAdd4s(dst: 0, lhs: 1, rhs: 2)) == 0x4E22_D420
+  assert enc_word(Arm64Inst.VFSub4s(dst: 0, lhs: 1, rhs: 2)) == 0x4EA2_D420
+  assert enc_word(Arm64Inst.VFMul4s(dst: 0, lhs: 1, rhs: 2)) == 0x6E22_DC20
+  assert enc_word(Arm64Inst.VFDiv4s(dst: 0, lhs: 1, rhs: 2)) == 0x6E22_FC20
+  assert enc_word(Arm64Inst.VFMla4s(dst: 0, lhs: 1, rhs: 2)) == 0x4E22_CC20
+  assert enc_word(Arm64Inst.VFrintm4s(dst: 0, src: 1)) == 0x4E21_9820
+  assert enc_word(Arm64Inst.VFMin4s(dst: 0, lhs: 1, rhs: 2)) == 0x4EA2_C420
+  assert enc_word(Arm64Inst.VFMinv4s(dst: 0, src: 1)) == 0x6EB0_C820
+  assert enc_word(Arm64Inst.VFAddp4s(dst: 0, lhs: 1, rhs: 2)) == 0x6E22_D420
+  assert enc_word(Arm64Inst.VFCmge4s(dst: 0, lhs: 1, rhs: 2)) == 0x6E22_E420
+  assert enc_word(Arm64Inst.VSubI324s(dst: 0, lhs: 1, rhs: 2)) == 0x6EA2_8420
+  assert enc_word(Arm64Inst.VAddI324s(dst: 0, lhs: 1, rhs: 2)) == 0x4EA2_8420
+  assert enc_word(Arm64Inst.VAddv4s(dst: 0, src: 1)) == 0x4EB1_B820
+  assert enc_word(Arm64Inst.VAnd16b(dst: 0, lhs: 1, rhs: 2)) == 0x4E22_1C20
+  assert enc_word(Arm64Inst.SMovToW(dst: 0, src: 1)) == 0x1E26_0020
+  assert enc_word(Arm64Inst.SMovFromW(dst: 0, src: 1)) == 0x1E27_0020
+  assert enc_word(Arm64Inst.FCvtDFromS(dst: 0, src: 1)) == 0x1E22_C020
+  assert enc_word(Arm64Inst.FCvtSFromD(dst: 0, src: 1)) == 0x1E62_4020
+  assert enc_word(Arm64Inst.SLdrOffset(dst: 0, base: 1, offset: 12)) == 0xBD40_0C20
+  assert enc_word(Arm64Inst.SStrOffset(src: 0, base: 1, offset: 12)) == 0xBD00_0C20
+  assert enc_word(Arm64Inst.WLdrOffset(dst: 0, base: 1, offset: 12)) == 0xB940_0C20
+  assert enc_word(Arm64Inst.WStrOffset(src: 0, base: 1, offset: 12)) == 0xB900_0C20
+  assert enc_word(Arm64Inst.VFCvtzs4s(dst: 0, src: 1)) == 0x4EA1_B820
+  assert enc_word(Arm64Inst.VUmovS(dst: 0, src: 1, lane: 2)) == 0x0E14_3C20
+}
+
+@test
+fn frontend_compiles_source_to_signed_macho_executable() {
+  src = """
+    # Idiomatic Emela syntax compiled directly to a signed arm64 Mach-O executable
+    pub fn double_val(x: Int64) -> Int64 {
+      x + x
+    }
+    pub fn main() -> Int64 {
+      i = 0
+      acc = 0
+      while i < 6 {
+        acc = acc + (i |> double_val())
+        i = i + 1
+      }
+      acc
+    }
+    """
+  exe_opt = {
+    m = Frontend.compile_source(src)
+    Verify.verify_module(m)
+    opt_m = Opt.optimize_module(m)
+    arm_fs = Lower.compile_module(opt_m)
+    enc = Encode.encode_module(arm_fs)
+    Some(Macho.emit_executable(enc, "main"))
+  } escape {
+    FrontendError(..) -> None
+    VerifyError(..)   -> None
+    EncodeError(..)   -> None
+    MachoError(..)    -> None
+  }
+  exe_opt match {
+    None -> assert False
+    Some(exe) -> {
+      # MH_MAGIC_64 + CPU_TYPE_ARM64 + MH_EXECUTE (2)
+      assert Bytes.slice(exe, 0, 4) == Bytes.hex("cffaedfe")
+      assert Bytes.slice(exe, 4, 8) == Bytes.hex("0c000001")
+      assert Bytes.slice(exe, 12, 16) == Bytes.hex("02000000")
+      # __TEXT (16384 bytes) + signed __LINKEDIT CodeSignature
+      assert Bytes.size(exe) > 16384
+    }
+  }
+}

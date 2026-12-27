@@ -1,0 +1,96 @@
+import Ir.{Func}
+import Regalloc.{AllocConfig, LiveRange, Location, RegAllocResult}
+import Samples
+import Std.Map.{Map}
+
+fn ranges_overlap(a: LiveRange, b: LiveRange) -> Bool {
+  # Touching at a single point (a.end == b.start) is allowed because def/use at the same
+  # instruction may reuse a dying operand's register.
+  a.start < b.end && b.start < a.end
+}
+
+fn assert_no_register_interference(res: RegAllocResult) {
+  List.each(res.ranges, |a| {
+    List.each(res.ranges, |b| {
+      if a.val < b.val && ranges_overlap(a, b) {
+        (Map.get(res.locations, a.val), Map.get(res.locations, b.val)) match {
+          (Some(Location.Reg(ra)), Some(Location.Reg(rb))) -> assert ra != rb
+          _                                                -> ()
+        }
+      }
+    })
+  })
+}
+
+fn check_sample_alloc(name: String, check: fn(RegAllocResult) -> ()) {
+  Samples.get_sample(name) match {
+    None -> assert False
+    Some(m) -> {
+      List.each(m.funcs, |f| {
+        res = Regalloc.allocate(f)
+        assert_no_register_interference(res)
+        check(res)
+      })
+    }
+  }
+}
+
+@test
+fn fib_puts_call_crossing_values_in_callee_saved_regs() {
+  check_sample_alloc("fib", |res| {
+    # v0 (n) and v5 (fib(n-1)) cross recursive calls, so both must be in x19..x28.
+    Map.get(res.locations, 0) match {
+      Some(Location.Reg(r)) -> assert r >= 19 && r <= 28
+      _                     -> assert False
+    }
+    Map.get(res.locations, 5) match {
+      Some(Location.Reg(r)) -> assert r >= 19 && r <= 28
+      _                     -> assert False
+    }
+    # v8 (fib(n-2)) does not cross any call, so it can live in a caller-saved register.
+    Map.get(res.locations, 8) match {
+      Some(Location.Reg(r)) -> assert r >= 9 && r <= 15
+      _                     -> assert False
+    }
+  })
+}
+
+@test
+fn loop_backedge_keeps_outer_param_live_across_loop() {
+  check_sample_alloc("sum_to_n", |res| {
+    # v0 (n) is defined in b0 and used in b1; loop b1 -> b2 -> b1 keeps v0 live to end of b2.
+    v0_range = List.find(res.ranges, |r| r.val == 0)
+    v8_range = List.find(res.ranges, |r| r.val == 8)
+    (v0_range, v8_range) match {
+      (Some(r0), Some(r8)) -> assert r0.end >= r8.end
+      _                    -> assert False
+    }
+  })
+}
+
+@test
+fn spill_stress_allocates_spills_without_interference() {
+  check_sample_alloc("spill_stress", |res| {
+    # 20 simultaneously live values exceed the 17 allocatable arm64 regs (7 caller + 10 callee).
+    assert res.spill_slots > 0
+  })
+}
+
+@test
+fn tiny_register_pool_forces_spills_cleanly_on_all_samples() {
+  tiny = AllocConfig(
+    caller_regs: [9, 10],
+    callee_regs: [19],
+    caller_fregs: [16, 17],
+    callee_fregs: [8],
+  )
+  Samples.get_sample("all") match {
+    None -> assert False
+    Some(m) -> {
+      List.each(m.funcs, |f| {
+        res = Regalloc.allocate_with_config(f, tiny)
+        assert_no_register_interference(res)
+      })
+    }
+  }
+}

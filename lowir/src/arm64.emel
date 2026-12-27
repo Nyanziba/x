@@ -1,0 +1,668 @@
+# Structured AArch64 machine instructions (GPR + Scalar FP/FMA + NEON 128-bit SIMD +
+# Branchless CSEL/CSINC + Indexed Memory) and Darwin arm64 assembly emitter.
+
+pub enum Cond {
+  Eq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  Mi
+  Pl
+  Ls
+  Hi
+} derive Eq, Show
+
+pub enum Arm64Inst {
+  Label(String)
+  Comment(String)
+  # Integer / GPR
+  MovReg(dst: Int, src: Int)
+  Movz(dst: Int, imm16: Int, shift: Int)
+  Movn(dst: Int, imm16: Int, shift: Int)
+  Movk(dst: Int, imm16: Int, shift: Int)
+  AddReg(dst: Int, lhs: Int, rhs: Int)
+  AddImm(dst: Int, src: Int, imm12: Int)
+  SubReg(dst: Int, lhs: Int, rhs: Int)
+  SubImm(dst: Int, src: Int, imm12: Int)
+  MulReg(dst: Int, lhs: Int, rhs: Int)
+  MaddReg(dst: Int, mul_lhs: Int, mul_rhs: Int, acc: Int)
+  SdivReg(dst: Int, lhs: Int, rhs: Int)
+  MsubReg(dst: Int, mul_lhs: Int, mul_rhs: Int, sub_from: Int)
+  LslImm(dst: Int, src: Int, shift: Int)
+  SxtwReg(dst: Int, src: Int)
+  AndReg(dst: Int, lhs: Int, rhs: Int)
+  OrrReg(dst: Int, lhs: Int, rhs: Int)
+  EorReg(dst: Int, lhs: Int, rhs: Int)
+  CmpReg(lhs: Int, rhs: Int)
+  CmpImmZero(src: Int)
+  Cset(dst: Int, cond: Cond)
+  Csel(dst: Int, lhs: Int, rhs: Int, cond: Cond)
+  Csinc(dst: Int, lhs: Int, rhs: Int, cond: Cond)
+  LdrOffset(dst: Int, base: Int, offset: Int)
+  StrOffset(src: Int, base: Int, offset: Int)
+  WLdrOffset(dst: Int, base: Int, offset: Int)
+  WStrOffset(src: Int, base: Int, offset: Int)
+  LdrIdx(dst: Int, base: Int, idx: Int)
+  StrIdx(src: Int, base: Int, idx: Int)
+  StpOffset(reg1: Int, reg2: Int, base: Int, offset: Int)
+  LdpOffset(reg1: Int, reg2: Int, base: Int, offset: Int)
+  PrfmPldl1(base: Int)
+  PrfmPstl1(base: Int)
+  # Scalar Floating-point (64-bit double D-registers)
+  FMovReg(dst: Int, src: Int)
+  FMovFromGpr(dst: Int, src: Int)
+  FMovToGpr(dst: Int, src: Int)
+  FAddReg(dst: Int, lhs: Int, rhs: Int)
+  FSubReg(dst: Int, lhs: Int, rhs: Int)
+  FMulReg(dst: Int, lhs: Int, rhs: Int)
+  FDivReg(dst: Int, lhs: Int, rhs: Int)
+  FMAddReg(dst: Int, mul_lhs: Int, mul_rhs: Int, acc: Int)
+  FSqrtReg(dst: Int, src: Int)
+  FrintmReg(dst: Int, src: Int)
+  FMinReg(dst: Int, lhs: Int, rhs: Int)
+  FCmpReg(lhs: Int, rhs: Int)
+  FCcmpReg(lhs: Int, rhs: Int, nzcv: Int, cond: Cond)
+  ScvtfReg(dst: Int, src: Int)
+  FcvtzsReg(dst: Int, src: Int)
+  FLdrOffset(dst: Int, base: Int, offset: Int)
+  FStrOffset(src: Int, base: Int, offset: Int)
+  FLdrIdx(dst: Int, base: Int, idx: Int)
+  FStrIdx(src: Int, base: Int, idx: Int)
+  # Scalar Floating-point (32-bit float S-registers)
+  SMovFromW(dst: Int, src: Int)
+  SMovToW(dst: Int, src: Int)
+  FCvtDFromS(dst: Int, src: Int)
+  FCvtSFromD(dst: Int, src: Int)
+  SAddReg(dst: Int, lhs: Int, rhs: Int)
+  SSubReg(dst: Int, lhs: Int, rhs: Int)
+  SMulReg(dst: Int, lhs: Int, rhs: Int)
+  SDivReg(dst: Int, lhs: Int, rhs: Int)
+  SMAddReg(dst: Int, mul_lhs: Int, mul_rhs: Int, acc: Int)
+  SFrintmReg(dst: Int, src: Int)
+  SMinReg(dst: Int, lhs: Int, rhs: Int)
+  SCmpReg(lhs: Int, rhs: Int)
+  SCcmpReg(lhs: Int, rhs: Int, nzcv: Int, cond: Cond)
+  SScvtfReg(dst: Int, src: Int)
+  SFcvtzsReg(dst: Int, src: Int)
+  SLdrOffset(dst: Int, base: Int, offset: Int)
+  SStrOffset(src: Int, base: Int, offset: Int)
+  # NEON 128-bit SIMD (2 x f64 = V.2D / Q-registers)
+  VLdrOffset(dst: Int, base: Int, offset: Int)
+  VStrOffset(src: Int, base: Int, offset: Int)
+  VMovReg(dst: Int, src: Int)
+  VDup2d(dst: Int, src: Int)
+  VZip12d(dst: Int, lhs: Int, rhs: Int)
+  VExtHi(dst: Int, src: Int)
+  VFAdd2d(dst: Int, lhs: Int, rhs: Int)
+  VFSub2d(dst: Int, lhs: Int, rhs: Int)
+  VFMul2d(dst: Int, lhs: Int, rhs: Int)
+  VFDiv2d(dst: Int, lhs: Int, rhs: Int)
+  VFrintm2d(dst: Int, src: Int)
+  VFMin2d(dst: Int, lhs: Int, rhs: Int)
+  VFMla2d(dst: Int, lhs: Int, rhs: Int)
+  VFAddp2d(dst: Int, src: Int)
+  VFCmge2d(dst: Int, lhs: Int, rhs: Int)
+  VSubI642d(dst: Int, lhs: Int, rhs: Int)
+  VAddI642d(dst: Int, lhs: Int, rhs: Int)
+  VAddpI642d(dst: Int, src: Int)
+  VLd32d(reg0: Int, base: Int)
+  VSt32d(reg0: Int, base: Int)
+  VLd32dPost48(reg0: Int, base: Int)
+  VSt32dPost48(reg0: Int, base: Int)
+  # NEON 128-bit SIMD (4 x f32 / 4 x i32 = V.4S for PCL PointXYZ)
+  VDup4s(dst: Int, src: Int)
+  VFAdd4s(dst: Int, lhs: Int, rhs: Int)
+  VFSub4s(dst: Int, lhs: Int, rhs: Int)
+  VFMul4s(dst: Int, lhs: Int, rhs: Int)
+  VFDiv4s(dst: Int, lhs: Int, rhs: Int)
+  VFrintm4s(dst: Int, src: Int)
+  VFMin4s(dst: Int, lhs: Int, rhs: Int)
+  VFMinv4s(dst: Int, src: Int)
+  VFMla4s(dst: Int, lhs: Int, rhs: Int)
+  VFAddp4s(dst: Int, lhs: Int, rhs: Int)
+  VFCmge4s(dst: Int, lhs: Int, rhs: Int)
+  VAnd16b(dst: Int, lhs: Int, rhs: Int)
+  VSubI324s(dst: Int, lhs: Int, rhs: Int)
+  VAddI324s(dst: Int, lhs: Int, rhs: Int)
+  VAddv4s(dst: Int, src: Int)
+  VFCvtzs4s(dst: Int, src: Int)
+  VUmovS(dst: Int, src: Int, lane: Int)
+  VLd44s(reg0: Int, base: Int)
+  VSt44s(reg0: Int, base: Int)
+  VLd44sPost64(reg0: Int, base: Int)
+  VSt44sPost64(reg0: Int, base: Int)
+  # Control flow & syscalls
+  Branch(label: String)
+  BCond(cond: Cond, label: String)
+  Cbz(reg: Int, label: String)
+  Cbnz(reg: Int, label: String)
+  Bl(symbol: String)
+  Svc(imm16: Int)
+  Ret
+} derive Eq, Show
+
+pub type Arm64Func(name: String, insts: List[Arm64Inst]) derive Eq, Show
+
+pub const SP_REG = 31
+pub const FP_REG = 29
+pub const LR_REG = 30
+
+pub fn reg_name(r: Int) -> String {
+  if r == SP_REG { "sp" } else { "x#{Int.to_string(r)}" }
+}
+
+pub fn freg_name(r: Int) -> String {
+  "d#{Int.to_string(r)}"
+}
+
+pub fn sreg_name(r: Int) -> String {
+  "s#{Int.to_string(r)}"
+}
+
+pub fn wreg_name(r: Int) -> String {
+  "w#{Int.to_string(r)}"
+}
+
+pub fn qreg_name(r: Int) -> String {
+  "q#{Int.to_string(r)}"
+}
+
+pub fn vreg_name(r: Int) -> String {
+  "v#{Int.to_string(r)}"
+}
+
+fn cond_name(c: Cond) -> String {
+  c match {
+    Cond.Eq -> "eq"
+    Cond.Ne -> "ne"
+    Cond.Lt -> "lt"
+    Cond.Le -> "le"
+    Cond.Gt -> "gt"
+    Cond.Ge -> "ge"
+    Cond.Mi -> "mi"
+    Cond.Pl -> "pl"
+    Cond.Ls -> "ls"
+    Cond.Hi -> "hi"
+  }
+}
+
+pub fn format_inst(inst: Arm64Inst) -> String {
+  inst match {
+    Arm64Inst.Label(name)        -> "#{name}:"
+    Arm64Inst.Comment(text)      -> "  // #{text}"
+    Arm64Inst.MovReg(dst:, src:) -> "  mov #{reg_name(dst)}, #{reg_name(src)}"
+    Arm64Inst.Movz(dst:, imm16:, shift:) -> {
+      if shift == 0 {
+        "  movz #{reg_name(dst)}, ##{Int.to_string(imm16)}"
+      } else {
+        "  movz #{reg_name(dst)}, ##{Int.to_string(imm16)}, lsl ##{Int.to_string(shift)}"
+      }
+    }
+    Arm64Inst.Movn(dst:, imm16:, shift:) -> {
+      if shift == 0 {
+        "  movn #{reg_name(dst)}, ##{Int.to_string(imm16)}"
+      } else {
+        "  movn #{reg_name(dst)}, ##{Int.to_string(imm16)}, lsl ##{Int.to_string(shift)}"
+      }
+    }
+    Arm64Inst.Movk(dst:, imm16:, shift:) -> {
+      if shift == 0 {
+        "  movk #{reg_name(dst)}, ##{Int.to_string(imm16)}"
+      } else {
+        "  movk #{reg_name(dst)}, ##{Int.to_string(imm16)}, lsl ##{Int.to_string(shift)}"
+      }
+    }
+    Arm64Inst.AddReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  add #{reg_name(dst)}, #{reg_name(lhs)}, #{reg_name(rhs)}"
+    Arm64Inst.AddImm(
+      dst:,
+      src:,
+      imm12:,
+    ) -> "  add #{reg_name(dst)}, #{reg_name(src)}, ##{Int.to_string(imm12)}"
+    Arm64Inst.SubReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  sub #{reg_name(dst)}, #{reg_name(lhs)}, #{reg_name(rhs)}"
+    Arm64Inst.SubImm(
+      dst:,
+      src:,
+      imm12:,
+    ) -> "  sub #{reg_name(dst)}, #{reg_name(src)}, ##{Int.to_string(imm12)}"
+    Arm64Inst.MulReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  mul #{reg_name(dst)}, #{reg_name(lhs)}, #{reg_name(rhs)}"
+    Arm64Inst.MaddReg(
+      dst:,
+      mul_lhs:,
+      mul_rhs:,
+      acc:,
+    ) -> "  madd #{reg_name(dst)}, #{reg_name(mul_lhs)}, #{reg_name(mul_rhs)}, #{reg_name(acc)}"
+    Arm64Inst.SdivReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  sdiv #{reg_name(dst)}, #{reg_name(lhs)}, #{reg_name(rhs)}"
+    Arm64Inst.MsubReg(
+      dst:,
+      mul_lhs:,
+      mul_rhs:,
+      sub_from:,
+    ) -> "  msub #{reg_name(dst)}, #{reg_name(mul_lhs)}, #{reg_name(mul_rhs)}, #{reg_name(sub_from)}"
+    Arm64Inst.LslImm(
+      dst:,
+      src:,
+      shift:,
+    ) -> "  lsl #{reg_name(dst)}, #{reg_name(src)}, ##{Int.to_string(shift)}"
+    Arm64Inst.SxtwReg(dst:, src:) -> "  sxtw #{reg_name(dst)}, w#{Int.to_string(src)}"
+    Arm64Inst.AndReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  and #{reg_name(dst)}, #{reg_name(lhs)}, #{reg_name(rhs)}"
+    Arm64Inst.OrrReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  orr #{reg_name(dst)}, #{reg_name(lhs)}, #{reg_name(rhs)}"
+    Arm64Inst.EorReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  eor #{reg_name(dst)}, #{reg_name(lhs)}, #{reg_name(rhs)}"
+    Arm64Inst.CmpReg(lhs:, rhs:) -> "  cmp #{reg_name(lhs)}, #{reg_name(rhs)}"
+    Arm64Inst.CmpImmZero(src:)   -> "  cmp #{reg_name(src)}, #0"
+    Arm64Inst.Cset(dst:, cond:)  -> "  cset #{reg_name(dst)}, #{cond_name(cond)}"
+    Arm64Inst.Csel(
+      dst:,
+      lhs:,
+      rhs:,
+      cond:,
+    ) -> "  csel #{reg_name(dst)}, #{reg_name(lhs)}, #{reg_name(rhs)}, #{cond_name(cond)}"
+    Arm64Inst.Csinc(
+      dst:,
+      lhs:,
+      rhs:,
+      cond:,
+    ) -> "  csinc #{reg_name(dst)}, #{reg_name(lhs)}, #{reg_name(rhs)}, #{cond_name(cond)}"
+    Arm64Inst.LdrOffset(dst:, base:, offset:) -> {
+      if offset == 0 {
+        "  ldr #{reg_name(dst)}, [#{reg_name(base)}]"
+      } else {
+        "  ldr #{reg_name(dst)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.StrOffset(src:, base:, offset:) -> {
+      if offset == 0 {
+        "  str #{reg_name(src)}, [#{reg_name(base)}]"
+      } else {
+        "  str #{reg_name(src)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.WLdrOffset(dst:, base:, offset:) -> {
+      if offset == 0 {
+        "  ldr #{wreg_name(dst)}, [#{reg_name(base)}]"
+      } else {
+        "  ldr #{wreg_name(dst)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.WStrOffset(src:, base:, offset:) -> {
+      if offset == 0 {
+        "  str #{wreg_name(src)}, [#{reg_name(base)}]"
+      } else {
+        "  str #{wreg_name(src)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.PrfmPldl1(base:)   -> "  prfm pldl1keep, [#{reg_name(base)}]"
+    Arm64Inst.PrfmPstl1(base:)   -> "  prfm pstl1keep, [#{reg_name(base)}]"
+    Arm64Inst.LdrIdx(
+      dst:,
+      base:,
+      idx:,
+    ) -> "  ldr #{reg_name(dst)}, [#{reg_name(base)}, #{reg_name(idx)}, lsl #3]"
+    Arm64Inst.StrIdx(
+      src:,
+      base:,
+      idx:,
+    ) -> "  str #{reg_name(src)}, [#{reg_name(base)}, #{reg_name(idx)}, lsl #3]"
+    Arm64Inst.StpOffset(reg1:, reg2:, base:, offset:) -> {
+      if offset == 0 {
+        "  stp #{reg_name(reg1)}, #{reg_name(reg2)}, [#{reg_name(base)}]"
+      } else {
+        "  stp #{reg_name(reg1)}, #{reg_name(reg2)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.LdpOffset(reg1:, reg2:, base:, offset:) -> {
+      if offset == 0 {
+        "  ldp #{reg_name(reg1)}, #{reg_name(reg2)}, [#{reg_name(base)}]"
+      } else {
+        "  ldp #{reg_name(reg1)}, #{reg_name(reg2)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.FMovReg(dst:, src:) -> "  fmov #{freg_name(dst)}, #{freg_name(src)}"
+    Arm64Inst.FMovFromGpr(dst:, src:) -> "  fmov #{freg_name(dst)}, #{reg_name(src)}"
+    Arm64Inst.FMovToGpr(dst:, src:) -> "  fmov #{reg_name(dst)}, #{freg_name(src)}"
+    Arm64Inst.FAddReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fadd #{freg_name(dst)}, #{freg_name(lhs)}, #{freg_name(rhs)}"
+    Arm64Inst.FSubReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fsub #{freg_name(dst)}, #{freg_name(lhs)}, #{freg_name(rhs)}"
+    Arm64Inst.FMulReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fmul #{freg_name(dst)}, #{freg_name(lhs)}, #{freg_name(rhs)}"
+    Arm64Inst.FDivReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fdiv #{freg_name(dst)}, #{freg_name(lhs)}, #{freg_name(rhs)}"
+    Arm64Inst.FMAddReg(
+      dst:,
+      mul_lhs:,
+      mul_rhs:,
+      acc:,
+    ) -> "  fmadd #{freg_name(dst)}, #{freg_name(mul_lhs)}, #{freg_name(mul_rhs)}, #{freg_name(acc)}"
+    Arm64Inst.FSqrtReg(dst:, src:) -> "  fsqrt #{freg_name(dst)}, #{freg_name(src)}"
+    Arm64Inst.FrintmReg(dst:, src:) -> "  frintm #{freg_name(dst)}, #{freg_name(src)}"
+    Arm64Inst.FMinReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fminnm #{freg_name(dst)}, #{freg_name(lhs)}, #{freg_name(rhs)}"
+    Arm64Inst.FCmpReg(lhs:, rhs:) -> "  fcmp #{freg_name(lhs)}, #{freg_name(rhs)}"
+    Arm64Inst.FCcmpReg(
+      lhs:,
+      rhs:,
+      nzcv:,
+      cond:,
+    ) -> "  fccmp #{freg_name(lhs)}, #{freg_name(rhs)}, ##{Int.to_string(nzcv)}, #{cond_name(cond)}"
+    Arm64Inst.ScvtfReg(dst:, src:) -> "  scvtf #{freg_name(dst)}, #{reg_name(src)}"
+    Arm64Inst.FcvtzsReg(dst:, src:) -> "  fcvtzs #{reg_name(dst)}, #{freg_name(src)}"
+    Arm64Inst.FLdrOffset(dst:, base:, offset:) -> {
+      if offset == 0 {
+        "  ldr #{freg_name(dst)}, [#{reg_name(base)}]"
+      } else {
+        "  ldr #{freg_name(dst)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.FStrOffset(src:, base:, offset:) -> {
+      if offset == 0 {
+        "  str #{freg_name(src)}, [#{reg_name(base)}]"
+      } else {
+        "  str #{freg_name(src)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.FLdrIdx(
+      dst:,
+      base:,
+      idx:,
+    ) -> "  ldr #{freg_name(dst)}, [#{reg_name(base)}, #{reg_name(idx)}, lsl #3]"
+    Arm64Inst.FStrIdx(
+      src:,
+      base:,
+      idx:,
+    ) -> "  str #{freg_name(src)}, [#{reg_name(base)}, #{reg_name(idx)}, lsl #3]"
+    Arm64Inst.SMovFromW(dst:, src:) -> "  fmov #{sreg_name(dst)}, #{wreg_name(src)}"
+    Arm64Inst.SMovToW(dst:, src:) -> "  fmov #{wreg_name(dst)}, #{sreg_name(src)}"
+    Arm64Inst.FCvtDFromS(dst:, src:) -> "  fcvt #{freg_name(dst)}, #{sreg_name(src)}"
+    Arm64Inst.FCvtSFromD(dst:, src:) -> "  fcvt #{sreg_name(dst)}, #{freg_name(src)}"
+    Arm64Inst.SAddReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fadd #{sreg_name(dst)}, #{sreg_name(lhs)}, #{sreg_name(rhs)}"
+    Arm64Inst.SSubReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fsub #{sreg_name(dst)}, #{sreg_name(lhs)}, #{sreg_name(rhs)}"
+    Arm64Inst.SMulReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fmul #{sreg_name(dst)}, #{sreg_name(lhs)}, #{sreg_name(rhs)}"
+    Arm64Inst.SDivReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fdiv #{sreg_name(dst)}, #{sreg_name(lhs)}, #{sreg_name(rhs)}"
+    Arm64Inst.SMAddReg(
+      dst:,
+      mul_lhs:,
+      mul_rhs:,
+      acc:,
+    ) -> "  fmadd #{sreg_name(dst)}, #{sreg_name(mul_lhs)}, #{sreg_name(mul_rhs)}, #{sreg_name(acc)}"
+    Arm64Inst.SFrintmReg(dst:, src:) -> "  frintm #{sreg_name(dst)}, #{sreg_name(src)}"
+    Arm64Inst.SMinReg(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fminnm #{sreg_name(dst)}, #{sreg_name(lhs)}, #{sreg_name(rhs)}"
+    Arm64Inst.SCmpReg(lhs:, rhs:) -> "  fcmp #{sreg_name(lhs)}, #{sreg_name(rhs)}"
+    Arm64Inst.SCcmpReg(
+      lhs:,
+      rhs:,
+      nzcv:,
+      cond:,
+    ) -> "  fccmp #{sreg_name(lhs)}, #{sreg_name(rhs)}, ##{Int.to_string(nzcv)}, #{cond_name(cond)}"
+    Arm64Inst.SScvtfReg(dst:, src:) -> "  scvtf #{sreg_name(dst)}, #{reg_name(src)}"
+    Arm64Inst.SFcvtzsReg(dst:, src:) -> "  fcvtzs #{reg_name(dst)}, #{sreg_name(src)}"
+    Arm64Inst.SLdrOffset(dst:, base:, offset:) -> {
+      if offset == 0 {
+        "  ldr #{sreg_name(dst)}, [#{reg_name(base)}]"
+      } else {
+        "  ldr #{sreg_name(dst)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.SStrOffset(src:, base:, offset:) -> {
+      if offset == 0 {
+        "  str #{sreg_name(src)}, [#{reg_name(base)}]"
+      } else {
+        "  str #{sreg_name(src)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.VLdrOffset(dst:, base:, offset:) -> {
+      if offset == 0 {
+        "  ldr #{qreg_name(dst)}, [#{reg_name(base)}]"
+      } else {
+        "  ldr #{qreg_name(dst)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.VStrOffset(src:, base:, offset:) -> {
+      if offset == 0 {
+        "  str #{qreg_name(src)}, [#{reg_name(base)}]"
+      } else {
+        "  str #{qreg_name(src)}, [#{reg_name(base)}, ##{Int.to_string(offset)}]"
+      }
+    }
+    Arm64Inst.VMovReg(dst:, src:) -> "  mov.16b #{vreg_name(dst)}, #{vreg_name(src)}"
+    Arm64Inst.VDup2d(dst:, src:) -> "  dup.2d #{vreg_name(dst)}, #{vreg_name(src)}[0]"
+    Arm64Inst.VZip12d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  zip1.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VExtHi(
+      dst:,
+      src:,
+    ) -> "  ext.16b #{vreg_name(dst)}, #{vreg_name(src)}, #{vreg_name(src)}, #8"
+    Arm64Inst.VFAdd2d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fadd.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFSub2d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fsub.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFMul2d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fmul.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFDiv2d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fdiv.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFrintm2d(dst:, src:) -> "  frintm.2d #{vreg_name(dst)}, #{vreg_name(src)}"
+    Arm64Inst.VFMin2d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fminnm.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFMla2d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fmla.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFAddp2d(dst:, src:) -> "  faddp.2d #{freg_name(dst)}, #{vreg_name(src)}"
+    Arm64Inst.VFCmge2d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fcmge.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VSubI642d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  sub.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VAddI642d(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  add.2d #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VAddpI642d(dst:, src:) -> "  addp.2d #{freg_name(dst)}, #{vreg_name(src)}"
+    Arm64Inst.VLd32d(
+      reg0:,
+      base:,
+    ) -> "  ld3.2d { #{vreg_name(reg0)}, #{vreg_name((reg0 + 1) % 32)}, #{vreg_name((reg0 + 2) % 32)} }, [#{reg_name(base)}]"
+    Arm64Inst.VSt32d(
+      reg0:,
+      base:,
+    ) -> "  st3.2d { #{vreg_name(reg0)}, #{vreg_name((reg0 + 1) % 32)}, #{vreg_name((reg0 + 2) % 32)} }, [#{reg_name(base)}]"
+    Arm64Inst.VLd32dPost48(
+      reg0:,
+      base:,
+    ) -> "  ld3.2d { #{vreg_name(reg0)}, #{vreg_name((reg0 + 1) % 32)}, #{vreg_name((reg0 + 2) % 32)} }, [#{reg_name(base)}], #48"
+    Arm64Inst.VSt32dPost48(
+      reg0:,
+      base:,
+    ) -> "  st3.2d { #{vreg_name(reg0)}, #{vreg_name((reg0 + 1) % 32)}, #{vreg_name((reg0 + 2) % 32)} }, [#{reg_name(base)}], #48"
+    Arm64Inst.VDup4s(dst:, src:) -> "  dup.4s #{vreg_name(dst)}, #{vreg_name(src)}[0]"
+    Arm64Inst.VFAdd4s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fadd.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFSub4s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fsub.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFMul4s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fmul.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFDiv4s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fdiv.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFrintm4s(dst:, src:) -> "  frintm.4s #{vreg_name(dst)}, #{vreg_name(src)}"
+    Arm64Inst.VFMin4s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fminnm.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFMinv4s(dst:, src:) -> "  fminnmv #{sreg_name(dst)}, #{vreg_name(src)}.4s"
+    Arm64Inst.VFMla4s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fmla.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFAddp4s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  faddp.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VFCmge4s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  fcmge.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VAnd16b(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  and.16b #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VSubI324s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  sub.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VAddI324s(
+      dst:,
+      lhs:,
+      rhs:,
+    ) -> "  add.4s #{vreg_name(dst)}, #{vreg_name(lhs)}, #{vreg_name(rhs)}"
+    Arm64Inst.VAddv4s(dst:, src:) -> "  addv #{sreg_name(dst)}, #{vreg_name(src)}.4s"
+    Arm64Inst.VFCvtzs4s(dst:, src:) -> "  fcvtzs.4s #{vreg_name(dst)}, #{vreg_name(src)}"
+    Arm64Inst.VUmovS(
+      dst:,
+      src:,
+      lane:,
+    ) -> "  umov #{wreg_name(dst)}, #{vreg_name(src)}.s[#{Int.to_string(lane)}]"
+    Arm64Inst.VLd44s(
+      reg0:,
+      base:,
+    ) -> "  ld4.4s { #{vreg_name(reg0)}, #{vreg_name((reg0 + 1) % 32)}, #{vreg_name((reg0 + 2) % 32)}, #{vreg_name((reg0 + 3) % 32)} }, [#{reg_name(base)}]"
+    Arm64Inst.VSt44s(
+      reg0:,
+      base:,
+    ) -> "  st4.4s { #{vreg_name(reg0)}, #{vreg_name((reg0 + 1) % 32)}, #{vreg_name((reg0 + 2) % 32)}, #{vreg_name((reg0 + 3) % 32)} }, [#{reg_name(base)}]"
+    Arm64Inst.VLd44sPost64(
+      reg0:,
+      base:,
+    ) -> "  ld4.4s { #{vreg_name(reg0)}, #{vreg_name((reg0 + 1) % 32)}, #{vreg_name((reg0 + 2) % 32)}, #{vreg_name((reg0 + 3) % 32)} }, [#{reg_name(base)}], #64"
+    Arm64Inst.VSt44sPost64(
+      reg0:,
+      base:,
+    ) -> "  st4.4s { #{vreg_name(reg0)}, #{vreg_name((reg0 + 1) % 32)}, #{vreg_name((reg0 + 2) % 32)}, #{vreg_name((reg0 + 3) % 32)} }, [#{reg_name(base)}], #64"
+    Arm64Inst.Branch(label:)     -> "  b #{label}"
+    Arm64Inst.BCond(cond:, label:) -> "  b.#{cond_name(cond)} #{label}"
+    Arm64Inst.Cbz(reg:, label:)  -> "  cbz #{reg_name(reg)}, #{label}"
+    Arm64Inst.Cbnz(reg:, label:) -> "  cbnz #{reg_name(reg)}, #{label}"
+    Arm64Inst.Bl(symbol:)        -> "  bl #{symbol}"
+    Arm64Inst.Svc(imm16:)        -> "  svc ##{Int.to_string(imm16)}"
+    Arm64Inst.Ret                -> "  ret"
+  }
+}
+
+pub fn emit_func_asm(func: Arm64Func) -> String {
+  sym = "_#{func.name}"
+  header = [".p2align 2", ".globl #{sym}", "#{sym}:"]
+  body = List.map(func.insts, format_inst)
+  List.join(List.append(header, body), "\n")
+}
+
+pub fn emit_module_asm(funcs: List[Arm64Func]) -> String {
+  preamble = ".text\n"
+  body = List.join(List.map(funcs, emit_func_asm), "\n\n")
+  "#{preamble}\n#{body}\n\n.subsections_via_symbols\n"
+}

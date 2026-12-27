@@ -1,0 +1,2264 @@
+# Self-contained Emela-syntax frontend for lowir:
+# Lexer -> Recursive-descent Parser -> Block-parameter SSA IR Builder.
+#
+# Compiles idiomatic Emela (.emel) source code directly into typed SSA IR -> AArch64 machine code:
+#   - `#` comments (and `//`), newline-separated statements (no semicolons required)
+#   - `pub fn name(a: Int64, b: Float) -> Int64 { ... }` with implicit last-expression return
+#   - 2-tuple return `(ptr, len)` -> AAPCS64 `(x0, x1)` (`em_bytes` ABI)
+#   - Type-inferred bindings `x = expr`, optional annotations `x: Float = expr`
+#   - Tuple destructuring `(vx, vy, vz) = Simd2.load3(p)` & `(vx, vy, vz, vw) = Simd4.load4(p)`
+#   - Expression-level `if cond { a } else { b }` (auto-lowers pure Int arms to branchless CSEL!)
+#   - Bottom-tested inverted `while cond { ... }` loops (no parens required)
+#   - Pipe operator `|>` and module-qualified intrinsics (`Mem.*`, `Simd2.*`, `Simd4.*`,
+#     `Float.*`, `Float32.*`, `Int64.*`, `Box.*`, `Grid.*`, `Box32.*`, `Grid32.*`)
+
+import Ir.{Block, Func, Inst, Module, Op, Param, Term, Ty}
+import Std.Map.{Map}
+import Std.Set.{Set}
+
+pub error FrontendError(message: String) derive Eq, Show
+
+# ---------------------------------------------------------------------------
+# Pure IEEE-754 binary64 & binary32 bit encoders (identical on JS & Native)
+# ---------------------------------------------------------------------------
+
+fn normalize_float(x: Float, exp: Int) -> (Float, Int) {
+  if x >= 2.0 {
+    normalize_float(x / 2.0, exp + 1)
+  } else if x < 1.0 && exp > -1022 {
+    normalize_float(x * 2.0, exp - 1)
+  } else {
+    (x, exp)
+  }
+}
+
+pub fn float_to_ieee754_bits(x: Float) -> Int64 {
+  if x == 0.0 {
+    0
+  } else {
+    neg = x < 0.0
+    sign_bit = if neg { Int64.shift_left(1, by: 63) } else { 0 }
+    abs_x = Float.abs(x)
+    (norm, exp) = normalize_float(abs_x, 0)
+    biased_exp = exp + 1023
+    frac = norm - 1.0
+    scale26 = 67108864.0
+    scaled_hi = frac * scale26
+    hi_i = Float.floor(scaled_hi)
+    rem = scaled_hi - Float.from_int(hi_i)
+    lo_i = Float.round(rem * scale26)
+    (hi_final, lo_final, exp_final) = if lo_i >= 67108864 {
+      hi2 = hi_i + 1
+      if hi2 >= 67108864 {
+        (0, 0, biased_exp + 1)
+      } else {
+        (hi2, 0, biased_exp)
+      }
+    } else {
+      (hi_i, lo_i, biased_exp)
+    }
+    mantissa = Int64.bit_or(
+      Int64.shift_left(Int64.from_int(hi_final), by: 26),
+      Int64.from_int(lo_final),
+    )
+    exp_bits = Int64.shift_left(Int64.from_int(exp_final), by: 52)
+    Int64.bit_or(sign_bit, Int64.bit_or(exp_bits, mantissa))
+  }
+}
+
+pub fn float_to_ieee754_f32_bits(x: Float) -> Int64 {
+  if x == 0.0 {
+    0
+  } else {
+    neg = x < 0.0
+    sign_bit = if neg { Int64.shift_left(1, by: 31) } else { 0 }
+    abs_x = Float.abs(x)
+    (norm, exp) = normalize_float(abs_x, 0)
+    biased_exp = exp + 127
+    if biased_exp <= 0 {
+      sign_bit
+    } else if biased_exp >= 255 {
+      Int64.bit_or(sign_bit, Int64.shift_left(255, by: 23))
+    } else {
+      frac = norm - 1.0
+      m_raw = Float.round(frac * 8388608.0)
+      (mant, exp_f) = if m_raw >= 8388608 {
+        (0, biased_exp + 1)
+      } else {
+        (m_raw, biased_exp)
+      }
+      exp_bits = Int64.shift_left(Int64.from_int(exp_f), by: 23)
+      Int64.bit_or(sign_bit, Int64.bit_or(exp_bits, Int64.from_int(mant)))
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Lexer (Emela syntax: `#` comments, optional semicolons, `|>`, `.`, `f` suffix)
+# ---------------------------------------------------------------------------
+
+enum Tok {
+  KwPub
+  KwFn
+  KwLet
+  KwIf
+  KwElse
+  KwWhile
+  KwReturn
+  KwReturn2
+  KwI64
+  KwF64
+  KwF32
+  KwVec2
+  KwVec4
+  Ident(String)
+  IntLit(Int64)
+  FloatLit(Float)
+  Float32Lit(Float)
+  LParen
+  RParen
+  LBrace
+  RBrace
+  Colon
+  Semi
+  Comma
+  Dot
+  Arrow
+  PipeGt
+  Assign
+  Plus
+  Minus
+  Star
+  Slash
+  Percent
+  EqEq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  AmpAmp
+  PipePipe
+  Amp
+  Pipe
+  Caret
+  Newline
+  Eof
+} derive Eq, Show
+
+fn is_hspace(ch: String) -> Bool {
+  ch == " " || ch == "\t" || ch == "\r"
+}
+
+fn is_digit(ch: String) -> Bool {
+  (
+    ch == "0"
+      || ch == "1"
+      || ch == "2"
+      || ch == "3"
+      || ch == "4"
+      || ch == "5"
+      || ch == "6"
+      || ch == "7"
+      || ch == "8"
+      || ch == "9"
+  )
+}
+
+fn is_ident_start(ch: String) -> Bool {
+  cps = String.code_points(ch)
+  List.head(cps) match {
+    None     -> False
+    Some(cp) -> (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95
+  }
+}
+
+fn is_ident_cont(ch: String) -> Bool {
+  is_ident_start(ch) || is_digit(ch)
+}
+
+fn skip_line_comment(chars: List[String]) -> List[String] {
+  chars match {
+    []             -> []
+    ["\n", ..rest] -> ["\n", ..rest]
+    [_, ..rest]    -> skip_line_comment(rest)
+  }
+}
+
+fn take_ident(chars: List[String], acc: List[String]) -> (String, List[String]) {
+  chars match {
+    [ch, ..rest] -> {
+      if is_ident_cont(ch) {
+        take_ident(rest, [ch, ..acc])
+      } else {
+        (String.concat(List.reverse(acc)), chars)
+      }
+    }
+    [] -> (String.concat(List.reverse(acc)), [])
+  }
+}
+
+fn take_number(
+  chars: List[String],
+  acc: List[String],
+  seen_dot: Bool,
+) -> (String, Bool, Bool, List[String]) {
+  chars match {
+    [ch, ..rest] -> {
+      if is_digit(ch) {
+        take_number(rest, [ch, ..acc], seen_dot)
+      } else if ch == "." && seen_dot == False {
+        take_number(rest, [ch, ..acc], True)
+      } else if ch == "f" && seen_dot {
+        (String.concat(List.reverse(acc)), True, True, rest)
+      } else {
+        (String.concat(List.reverse(acc)), seen_dot, False, chars)
+      }
+    }
+    [] -> (String.concat(List.reverse(acc)), seen_dot, False, [])
+  }
+}
+
+fn keyword_or_ident(word: String) -> Tok {
+  word match {
+    "pub"     -> Tok.KwPub
+    "fn"      -> Tok.KwFn
+    "let"     -> Tok.KwLet
+    "if"      -> Tok.KwIf
+    "else"    -> Tok.KwElse
+    "while"   -> Tok.KwWhile
+    "return"  -> Tok.KwReturn
+    "return2" -> Tok.KwReturn2
+    "Int"     -> Tok.KwI64
+    "Int64"   -> Tok.KwI64
+    "i64"     -> Tok.KwI64
+    "Float"   -> Tok.KwF64
+    "Float64" -> Tok.KwF64
+    "f64"     -> Tok.KwF64
+    "Float32" -> Tok.KwF32
+    "f32"     -> Tok.KwF32
+    "Vec2"    -> Tok.KwVec2
+    "v2f64"   -> Tok.KwVec2
+    "Vec4"    -> Tok.KwVec4
+    "v4f32"   -> Tok.KwVec4
+    _         -> Tok.Ident(word)
+  }
+}
+
+fn parse_i64_digits(s: String) -> Int64 fails FrontendError {
+  List.fold(String.chars(s), Int64.from_int(0), |acc, ch| {
+    d = Int.parse(ch) escape {
+      ParseError(_) -> fail FrontendError(message: "invalid integer literal `#{s}`")
+    }
+    acc * 10 + Int64.from_int(d)
+  })
+}
+
+fn push_nl(acc: List[Tok]) -> List[Tok] {
+  acc match {
+    [Tok.Newline, ..] -> acc
+    _                 -> [Tok.Newline, ..acc]
+  }
+}
+
+fn lex_loop(chars: List[String], acc: List[Tok]) -> List[Tok] fails FrontendError {
+  chars match {
+    []                 -> List.reverse([Tok.Eof, ..acc])
+    ["#", ..rest]      -> lex_loop(skip_line_comment(rest), acc)
+    ["/", "/", ..rest] -> lex_loop(skip_line_comment(rest), acc)
+    ["\n", ..rest]     -> lex_loop(rest, push_nl(acc))
+    ["-", ">", ..rest] -> lex_loop(rest, [Tok.Arrow, ..acc])
+    ["|", ">", ..rest] -> lex_loop(rest, [Tok.PipeGt, ..acc])
+    ["=", "=", ..rest] -> lex_loop(rest, [Tok.EqEq, ..acc])
+    ["!", "=", ..rest] -> lex_loop(rest, [Tok.Ne, ..acc])
+    ["<", "=", ..rest] -> lex_loop(rest, [Tok.Le, ..acc])
+    [">", "=", ..rest] -> lex_loop(rest, [Tok.Ge, ..acc])
+    ["&", "&", ..rest] -> lex_loop(rest, [Tok.AmpAmp, ..acc])
+    ["|", "|", ..rest] -> lex_loop(rest, [Tok.PipePipe, ..acc])
+    [ch, ..rest] -> {
+      if is_hspace(ch) {
+        lex_loop(rest, acc)
+      } else if is_ident_start(ch) {
+        (word, rest1) = take_ident(rest, [ch])
+        lex_loop(rest1, [keyword_or_ident(word), ..acc])
+      } else if is_digit(ch) {
+        (num_str, is_float, is_f32, rest1) = take_number(rest, [ch], False)
+        tok = if is_float {
+          f = Float.parse(num_str) escape {
+            ParseError(_) -> fail FrontendError(message: "invalid float literal `#{num_str}`")
+          }
+          if is_f32 { Tok.Float32Lit(f) } else { Tok.FloatLit(f) }
+        } else {
+          Tok.IntLit(parse_i64_digits(num_str))
+        }
+        lex_loop(rest1, [tok, ..acc])
+      } else {
+        tok = ch match {
+          "(" -> Tok.LParen
+          ")" -> Tok.RParen
+          "{" -> Tok.LBrace
+          "}" -> Tok.RBrace
+          ":" -> Tok.Colon
+          ";" -> Tok.Semi
+          "," -> Tok.Comma
+          "." -> Tok.Dot
+          "=" -> Tok.Assign
+          "+" -> Tok.Plus
+          "-" -> Tok.Minus
+          "*" -> Tok.Star
+          "/" -> Tok.Slash
+          "%" -> Tok.Percent
+          "<" -> Tok.Lt
+          ">" -> Tok.Gt
+          "&" -> Tok.Amp
+          "|" -> Tok.Pipe
+          "^" -> Tok.Caret
+          _   -> fail FrontendError(message: "unexpected character `#{ch}`")
+        }
+        lex_loop(rest, [tok, ..acc])
+      }
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# AST
+# ---------------------------------------------------------------------------
+
+enum BinOp {
+  Add
+  Sub
+  Mul
+  Div
+  Rem
+  Eq
+  Ne
+  Lt
+  Le
+  Gt
+  Ge
+  BitAnd
+  BitOr
+  BitXor
+} derive Show
+
+enum Expr {
+  IntLit(Int64)
+  FloatLit(Float)
+  Float32Lit(Float)
+  Var(String)
+  Neg(Expr)
+  Bin(op: BinOp, lhs: Expr, rhs: Expr)
+  Call(callee: String, args: List[Expr])
+  IfExpr(cond: Expr, then_expr: Expr, else_expr: Expr)
+  Tuple2(Expr, Expr)
+}
+
+enum Stmt {
+  Bind(name: String, ty: Option[Ty], value: Expr)
+  BindTuple3(a: String, b: String, c: String, value: Expr)
+  BindTuple4(a: String, b: String, c: String, d: String, value: Expr)
+  If(cond: Expr, then_body: List[Stmt], else_body: List[Stmt])
+  While(cond: Expr, body: List[Stmt])
+  Return(Expr)
+  Return2(Expr, Expr)
+  ExprStmt(Expr)
+}
+
+type FnDecl(name: String, params: List[(String, Ty)], ret_ty: Ty, body: List[Stmt])
+
+# ---------------------------------------------------------------------------
+# Recursive-descent Parser (Emela syntax + backward-compatible C-like forms)
+# ---------------------------------------------------------------------------
+
+fn skip_nl(tokens: List[Tok]) -> List[Tok] {
+  tokens match {
+    [Tok.Newline, ..rest] -> skip_nl(rest)
+    _                     -> tokens
+  }
+}
+
+fn skip_seps(tokens: List[Tok]) -> List[Tok] {
+  tokens match {
+    [Tok.Newline, ..rest] -> skip_seps(rest)
+    [Tok.Semi, ..rest]    -> skip_seps(rest)
+    _                     -> tokens
+  }
+}
+
+fn expect_tok(tokens: List[Tok], expected: Tok, label: String) -> List[Tok] fails FrontendError {
+  skip_nl(tokens) match {
+    [t, ..rest] -> {
+      if t == expected {
+        rest
+      } else {
+        fail FrontendError(message: "expected #{label}, found #{inspect(t)}")
+      }
+    }
+    [] -> fail FrontendError(message: "expected #{label}, found end of input")
+  }
+}
+
+fn parse_ty(tokens: List[Tok]) -> (Ty, List[Tok]) fails FrontendError {
+  skip_nl(tokens) match {
+    [Tok.KwI64, ..rest] -> (Ty.Int, rest)
+    [Tok.KwF64, ..rest] -> (Ty.Float, rest)
+    [Tok.KwF32, ..rest] -> (Ty.Float32, rest)
+    [Tok.KwVec2, ..rest] -> (Ty.Vec2, rest)
+    [Tok.KwVec4, ..rest] -> (Ty.Vec4, rest)
+    # 2-tuple return type `(Int64, Int64)` -> ABI `em_bytes` in `(x0, x1)`
+    [Tok.LParen, ..r0] -> {
+      (_, r1) = parse_ty(r0)
+      r2 = expect_tok(r1, Tok.Comma, "`,`")
+      (_, r3) = parse_ty(r2)
+      r4 = expect_tok(r3, Tok.RParen, "`)`")
+      (Ty.Int, r4)
+    }
+    [t, ..] -> fail FrontendError(
+      message: "expected type (Int/Int64/Float/Float32/Vec2/Vec4), found #{inspect(t)}",
+    )
+    [] -> fail FrontendError(message: "expected type, found end of input")
+  }
+}
+
+fn parse_ident(tokens: List[Tok]) -> (String, List[Tok]) fails FrontendError {
+  skip_nl(tokens) match {
+    [Tok.Ident(name), ..rest] -> (name, rest)
+    [t, ..] -> fail FrontendError(message: "expected identifier, found #{inspect(t)}")
+    []      -> fail FrontendError(message: "expected identifier, found end of input")
+  }
+}
+
+# Allow module prefixes even when the module name matches a type keyword (`Float.floor`, `Int64.sxtw`, `Float32.fma`)
+fn tok_as_mod_name(tok: Tok) -> Option[String] {
+  tok match {
+    Tok.Ident(name) -> Some(name)
+    Tok.KwI64       -> Some("Int64")
+    Tok.KwF64       -> Some("Float")
+    Tok.KwF32       -> Some("Float32")
+    Tok.KwVec2      -> Some("Vec2")
+    Tok.KwVec4      -> Some("Vec4")
+    _               -> None
+  }
+}
+
+fn parse_arg_list(tokens: List[Tok], acc: List[Expr]) -> (List[Expr], List[Tok])
+  fails FrontendError {
+  t0 = skip_nl(tokens)
+  t0 match {
+    [Tok.RParen, ..rest] -> (List.reverse(acc), rest)
+    _ -> {
+      (e, rest1) = parse_expr(t0)
+      skip_nl(rest1) match {
+        [Tok.Comma, ..rest2] -> parse_arg_list(rest2, [e, ..acc])
+        [Tok.RParen, ..rest2] -> (List.reverse([e, ..acc]), rest2)
+        [t, ..] -> fail FrontendError(
+          message: "expected `,` or `)` in call arguments, found #{inspect(t)}",
+        )
+        [] -> fail FrontendError(message: "unterminated call argument list")
+      }
+    }
+  }
+}
+
+fn parse_primary(tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  t0 = skip_nl(tokens)
+  t0 match {
+    [Tok.IntLit(n), ..rest] -> (Expr.IntLit(n), rest)
+    [Tok.FloatLit(f), ..rest] -> (Expr.FloatLit(f), rest)
+    [Tok.Float32Lit(f), ..rest] -> (Expr.Float32Lit(f), rest)
+    [Tok.KwIf, ..rest] -> {
+      (cond, r1) = parse_expr(rest)
+      r2 = expect_tok(r1, Tok.LBrace, "`{`")
+      (then_e, r3) = parse_expr(r2)
+      r4 = expect_tok(r3, Tok.RBrace, "`}`")
+      r5 = expect_tok(r4, Tok.KwElse, "`else`")
+      r6 = expect_tok(r5, Tok.LBrace, "`{`")
+      (else_e, r7) = parse_expr(r6)
+      r8 = expect_tok(r7, Tok.RBrace, "`}`")
+      (Expr.IfExpr(cond:, then_expr: then_e, else_expr: else_e), r8)
+    }
+    [t_mod, Tok.Dot, Tok.Ident(member), Tok.LParen, ..rest] -> {
+      tok_as_mod_name(t_mod) match {
+        Some(mod_name) -> {
+          (args, rest1) = parse_arg_list(rest, [])
+          (Expr.Call(callee: "#{mod_name}.#{member}", args:), rest1)
+        }
+        None -> fail FrontendError(
+          message: "unexpected token before `.#{member}`: #{inspect(t_mod)}",
+        )
+      }
+    }
+    [Tok.Ident(name), Tok.LParen, ..rest] -> {
+      (args, rest1) = parse_arg_list(rest, [])
+      (Expr.Call(callee: name, args:), rest1)
+    }
+    [Tok.Ident(name), ..rest] -> (Expr.Var(name), rest)
+    [Tok.LParen, ..rest] -> {
+      (e1, r1) = parse_expr(rest)
+      skip_nl(r1) match {
+        [Tok.Comma, ..r2] -> {
+          (e2, r3) = parse_expr(r2)
+          r4 = expect_tok(r3, Tok.RParen, "`)`")
+          (Expr.Tuple2(e1, e2), r4)
+        }
+        [Tok.RParen, ..r2] -> (e1, r2)
+        [t, ..] -> fail FrontendError(
+          message: "expected `,` or `)` in parenthesized expression, found #{inspect(t)}",
+        )
+        [] -> fail FrontendError(message: "unterminated `(`")
+      }
+    }
+    [t, ..] -> fail FrontendError(message: "unexpected token in expression: #{inspect(t)}")
+    []      -> fail FrontendError(message: "unexpected end of input in expression")
+  }
+}
+
+fn parse_unary(tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  t0 = skip_nl(tokens)
+  t0 match {
+    [Tok.Minus, ..rest] -> {
+      (e, rest1) = parse_unary(rest)
+      (Expr.Neg(e), rest1)
+    }
+    _ -> parse_primary(t0)
+  }
+}
+
+fn parse_mul_rest(lhs: Expr, tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  tokens match {
+    [Tok.Star, ..rest] -> {
+      (rhs, rest1) = parse_unary(rest)
+      parse_mul_rest(Expr.Bin(op: BinOp.Mul, lhs:, rhs:), rest1)
+    }
+    [Tok.Slash, ..rest] -> {
+      (rhs, rest1) = parse_unary(rest)
+      parse_mul_rest(Expr.Bin(op: BinOp.Div, lhs:, rhs:), rest1)
+    }
+    [Tok.Percent, ..rest] -> {
+      (rhs, rest1) = parse_unary(rest)
+      parse_mul_rest(Expr.Bin(op: BinOp.Rem, lhs:, rhs:), rest1)
+    }
+    _ -> (lhs, tokens)
+  }
+}
+
+fn parse_mul(tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  (lhs, rest) = parse_unary(tokens)
+  parse_mul_rest(lhs, rest)
+}
+
+fn parse_add_rest(lhs: Expr, tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  tokens match {
+    [Tok.Plus, ..rest] -> {
+      (rhs, rest1) = parse_mul(rest)
+      parse_add_rest(Expr.Bin(op: BinOp.Add, lhs:, rhs:), rest1)
+    }
+    [Tok.Minus, ..rest] -> {
+      (rhs, rest1) = parse_mul(rest)
+      parse_add_rest(Expr.Bin(op: BinOp.Sub, lhs:, rhs:), rest1)
+    }
+    _ -> (lhs, tokens)
+  }
+}
+
+fn parse_add(tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  (lhs, rest) = parse_mul(tokens)
+  parse_add_rest(lhs, rest)
+}
+
+fn parse_cmp(tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  (lhs, rest) = parse_add(tokens)
+  rest match {
+    [Tok.EqEq, ..r1] -> {
+      (rhs, r2) = parse_add(r1)
+      (Expr.Bin(op: BinOp.Eq, lhs:, rhs:), r2)
+    }
+    [Tok.Ne, ..r1] -> {
+      (rhs, r2) = parse_add(r1)
+      (Expr.Bin(op: BinOp.Ne, lhs:, rhs:), r2)
+    }
+    [Tok.Lt, ..r1] -> {
+      (rhs, r2) = parse_add(r1)
+      (Expr.Bin(op: BinOp.Lt, lhs:, rhs:), r2)
+    }
+    [Tok.Le, ..r1] -> {
+      (rhs, r2) = parse_add(r1)
+      (Expr.Bin(op: BinOp.Le, lhs:, rhs:), r2)
+    }
+    [Tok.Gt, ..r1] -> {
+      (rhs, r2) = parse_add(r1)
+      (Expr.Bin(op: BinOp.Gt, lhs:, rhs:), r2)
+    }
+    [Tok.Ge, ..r1] -> {
+      (rhs, r2) = parse_add(r1)
+      (Expr.Bin(op: BinOp.Ge, lhs:, rhs:), r2)
+    }
+    _ -> (lhs, rest)
+  }
+}
+
+fn parse_bit_rest(lhs: Expr, tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  tokens match {
+    [Tok.Amp, ..rest] -> {
+      (rhs, rest1) = parse_cmp(rest)
+      parse_bit_rest(Expr.Bin(op: BinOp.BitAnd, lhs:, rhs:), rest1)
+    }
+    [Tok.AmpAmp, ..rest] -> {
+      (rhs, rest1) = parse_cmp(rest)
+      parse_bit_rest(Expr.Bin(op: BinOp.BitAnd, lhs:, rhs:), rest1)
+    }
+    [Tok.Pipe, ..rest] -> {
+      (rhs, rest1) = parse_cmp(rest)
+      parse_bit_rest(Expr.Bin(op: BinOp.BitOr, lhs:, rhs:), rest1)
+    }
+    [Tok.PipePipe, ..rest] -> {
+      (rhs, rest1) = parse_cmp(rest)
+      parse_bit_rest(Expr.Bin(op: BinOp.BitOr, lhs:, rhs:), rest1)
+    }
+    [Tok.Caret, ..rest] -> {
+      (rhs, rest1) = parse_cmp(rest)
+      parse_bit_rest(Expr.Bin(op: BinOp.BitXor, lhs:, rhs:), rest1)
+    }
+    _ -> (lhs, tokens)
+  }
+}
+
+fn parse_pipe_rest(lhs: Expr, tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  skip_nl(tokens) match {
+    [Tok.PipeGt, ..rest] -> {
+      (rhs, rest1) = parse_primary(rest)
+      piped = rhs match {
+        Expr.Call(callee:, args:) -> Expr.Call(callee:, args: [lhs, ..args])
+        Expr.Var(name) -> Expr.Call(callee: name, args: [lhs])
+        _ -> fail FrontendError(message: "right-hand side of `|>` must be a function call")
+      }
+      parse_pipe_rest(piped, rest1)
+    }
+    _ -> (lhs, tokens)
+  }
+}
+
+fn parse_expr(tokens: List[Tok]) -> (Expr, List[Tok]) fails FrontendError {
+  (lhs, rest) = parse_cmp(tokens)
+  (e1, rest1) = parse_bit_rest(lhs, rest)
+  parse_pipe_rest(e1, rest1)
+}
+
+fn parse_block_stmts(tokens: List[Tok], acc: List[Stmt]) -> (List[Stmt], List[Tok])
+  fails FrontendError {
+  t0 = skip_seps(tokens)
+  t0 match {
+    [Tok.RBrace, ..rest] -> (List.reverse(acc), rest)
+    []                   -> fail FrontendError(message: "unterminated block `{`")
+    _ -> {
+      (stmt, rest1) = parse_stmt(t0)
+      parse_block_stmts(rest1, [stmt, ..acc])
+    }
+  }
+}
+
+fn parse_block(tokens: List[Tok]) -> (List[Stmt], List[Tok]) fails FrontendError {
+  rest = expect_tok(tokens, Tok.LBrace, "`{`")
+  parse_block_stmts(rest, [])
+}
+
+fn consume_opt_semi(tokens: List[Tok]) -> List[Tok] {
+  tokens match {
+    [Tok.Semi, ..rest] -> rest
+    _                  -> tokens
+  }
+}
+
+fn parse_stmt(tokens: List[Tok]) -> (Stmt, List[Tok]) fails FrontendError {
+  t0 = skip_seps(tokens)
+  t0 match {
+    # Legacy/explicit `let x: Ty = expr` or `let x = expr`
+    [Tok.KwLet, Tok.Ident(name), Tok.Colon, ..rest] -> {
+      (ty, r1) = parse_ty(rest)
+      r2 = expect_tok(r1, Tok.Assign, "`=`")
+      (value, r3) = parse_expr(r2)
+      (Stmt.Bind(name:, ty: Some(ty), value:), consume_opt_semi(r3))
+    }
+    [Tok.KwLet, Tok.Ident(name), Tok.Assign, ..rest] -> {
+      (value, r1) = parse_expr(rest)
+      (Stmt.Bind(name:, ty: None, value:), consume_opt_semi(r1))
+    }
+    # Emela typed binding `x: Ty = expr`
+    [Tok.Ident(name), Tok.Colon, ..rest] -> {
+      (ty, r1) = parse_ty(rest)
+      r2 = expect_tok(r1, Tok.Assign, "`=`")
+      (value, r3) = parse_expr(r2)
+      (Stmt.Bind(name:, ty: Some(ty), value:), consume_opt_semi(r3))
+    }
+    # Emela inferred binding / reassignment `x = expr`
+    [Tok.Ident(name), Tok.Assign, ..rest] -> {
+      (value, r1) = parse_expr(rest)
+      (Stmt.Bind(name:, ty: None, value:), consume_opt_semi(r1))
+    }
+    # Emela tuple destructuring `(a, b, c) = expr` or `(a, b, c, d) = expr`
+    [
+      Tok.LParen,
+      Tok.Ident(a),
+      Tok.Comma,
+      Tok.Ident(b),
+      Tok.Comma,
+      Tok.Ident(c),
+      Tok.RParen,
+      Tok.Assign,
+      ..rest,
+    ] -> {
+      (value, r1) = parse_expr(rest)
+      (Stmt.BindTuple3(a:, b:, c:, value:), consume_opt_semi(r1))
+    }
+    [
+      Tok.LParen,
+      Tok.Ident(a),
+      Tok.Comma,
+      Tok.Ident(b),
+      Tok.Comma,
+      Tok.Ident(c),
+      Tok.Comma,
+      Tok.Ident(d),
+      Tok.RParen,
+      Tok.Assign,
+      ..rest,
+    ] -> {
+      (value, r1) = parse_expr(rest)
+      (Stmt.BindTuple4(a:, b:, c:, d:, value:), consume_opt_semi(r1))
+    }
+    # Emela `if cond { ... } else { ... }` (parens optional!)
+    [Tok.KwIf, ..rest] -> {
+      (cond, r1) = parse_expr(rest)
+      (then_body, r2) = parse_block(r1)
+      skip_nl(r2) match {
+        [Tok.KwElse, ..r3] -> {
+          skip_nl(r3) match {
+            [Tok.KwIf, ..] -> {
+              (else_if_stmt, r4) = parse_stmt(r3)
+              (Stmt.If(cond:, then_body:, else_body: [else_if_stmt]), r4)
+            }
+            _ -> {
+              (else_body, r4) = parse_block(r3)
+              (Stmt.If(cond:, then_body:, else_body:), r4)
+            }
+          }
+        }
+        _ -> (Stmt.If(cond:, then_body:, else_body: []), r2)
+      }
+    }
+    # Emela `while cond { ... }` (parens optional!)
+    [Tok.KwWhile, ..rest] -> {
+      (cond, r1) = parse_expr(rest)
+      (body, r2) = parse_block(r1)
+      (Stmt.While(cond:, body:), r2)
+    }
+    [Tok.KwReturn, ..rest] -> {
+      (value, r1) = parse_expr(rest)
+      (Stmt.Return(value), consume_opt_semi(r1))
+    }
+    [Tok.KwReturn2, ..rest] -> {
+      r1 = expect_tok(rest, Tok.LParen, "`(`")
+      (a, r2) = parse_expr(r1)
+      r3 = expect_tok(r2, Tok.Comma, "`,`")
+      (b_e, r4) = parse_expr(r3)
+      r5 = expect_tok(r4, Tok.RParen, "`)`")
+      (Stmt.Return2(a, b_e), consume_opt_semi(r5))
+    }
+    _ -> {
+      (e, r1) = parse_expr(t0)
+      (Stmt.ExprStmt(e), consume_opt_semi(r1))
+    }
+  }
+}
+
+fn parse_param_list(tokens: List[Tok], acc: List[(String, Ty)]) -> (List[(String, Ty)], List[Tok])
+  fails FrontendError {
+  t0 = skip_nl(tokens)
+  t0 match {
+    [Tok.RParen, ..rest] -> (List.reverse(acc), rest)
+    _ -> {
+      (name, r1) = parse_ident(t0)
+      r2 = expect_tok(r1, Tok.Colon, "`:`")
+      (ty, r3) = parse_ty(r2)
+      skip_nl(r3) match {
+        [Tok.Comma, ..r4] -> parse_param_list(r4, [(name, ty), ..acc])
+        [Tok.RParen, ..r4] -> (List.reverse([(name, ty), ..acc]), r4)
+        [t, ..] -> fail FrontendError(
+          message: "expected `,` or `)` in fn params, found #{inspect(t)}",
+        )
+        [] -> fail FrontendError(message: "unterminated fn parameter list")
+      }
+    }
+  }
+}
+
+fn parse_fn(tokens: List[Tok]) -> (FnDecl, List[Tok]) fails FrontendError {
+  t0 = skip_seps(tokens) match {
+    [Tok.KwPub, ..rest] -> rest
+    other               -> other
+  }
+  r0 = expect_tok(t0, Tok.KwFn, "`fn`")
+  (name, r1) = parse_ident(r0)
+  r2 = expect_tok(r1, Tok.LParen, "`(`")
+  (params, r3) = parse_param_list(r2, [])
+  r4 = expect_tok(r3, Tok.Arrow, "`->`")
+  (ret_ty, r5) = parse_ty(r4)
+  (body, r6) = parse_block(r5)
+  (FnDecl(name:, params:, ret_ty:, body:), r6)
+}
+
+fn parse_program(tokens: List[Tok], acc: List[FnDecl]) -> List[FnDecl] fails FrontendError {
+  skip_seps(tokens) match {
+    [Tok.Eof] -> List.reverse(acc)
+    []        -> List.reverse(acc)
+    rest -> {
+      (decl, rest1) = parse_fn(rest)
+      parse_program(rest1, [decl, ..acc])
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# Implicit tail-return conversion (Emela last-expression return semantics)
+# ---------------------------------------------------------------------------
+
+fn rewrite_tail_return(stmts: List[Stmt]) -> List[Stmt] {
+  List.reverse(stmts) match {
+    [] -> []
+    [last, ..init_rev] -> {
+      last1 = last match {
+        Stmt.ExprStmt(Expr.Tuple2(e1, e2)) -> Stmt.Return2(e1, e2)
+        Stmt.ExprStmt(e)                   -> Stmt.Return(e)
+        Stmt.If(cond:, then_body:, else_body:) -> {
+          if List.is_empty(else_body) {
+            Stmt.If(cond:, then_body:, else_body:)
+          } else {
+            Stmt.If(
+              cond:,
+              then_body: rewrite_tail_return(then_body),
+              else_body: rewrite_tail_return(else_body),
+            )
+          }
+        }
+        other                              -> other
+      }
+      List.reverse([last1, ..init_rev])
+    }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# SSA IR Builder (automatic block-parameter construction for while & if/else)
+# ---------------------------------------------------------------------------
+
+fn mutated_vars_in_stmts(stmts: List[Stmt], acc: Set[String]) -> Set[String] {
+  List.fold(stmts, acc, |s, stmt| {
+    stmt match {
+      Stmt.Bind(name:, ty: _, value: _)     -> Set.insert(s, name)
+      Stmt.BindTuple3(a:, b:, c:, value: _) -> Set.insert(Set.insert(Set.insert(s, a), b), c)
+      Stmt.BindTuple4(a:, b:, c:, d:, value: _) -> Set.insert(
+        Set.insert(Set.insert(Set.insert(s, a), b), c),
+        d,
+      )
+      Stmt.If(cond: _, then_body:, else_body:) -> {
+        s1 = mutated_vars_in_stmts(then_body, s)
+        mutated_vars_in_stmts(else_body, s1)
+      }
+      Stmt.While(cond: _, body:)            -> mutated_vars_in_stmts(body, s)
+      _                                     -> s
+    }
+  })
+}
+
+type Builder(
+  fn_sigs: Map[String, Ty],
+  next_val: Int,
+  next_block: Int,
+  cur_block_id: Int,
+  cur_params: List[Param],
+  cur_insts_rev: List[Inst],
+  finished_blocks_rev: List[Block],
+  env: Map[String, (Int, Ty)],
+  terminated: Bool,
+)
+
+fn fresh_val(b: Builder) -> (Int, Builder) {
+  (b.next_val, Builder(next_val: b.next_val + 1, ..b))
+}
+
+fn fresh_block_id(b: Builder) -> (Int, Builder) {
+  (b.next_block, Builder(next_block: b.next_block + 1, ..b))
+}
+
+fn emit_inst(b: Builder, ty: Ty, op: Op) -> (Int, Builder) {
+  (v, b1) = fresh_val(b)
+  inst = Inst(dst: v, ty:, op:)
+  (v, Builder(cur_insts_rev: [inst, ..b1.cur_insts_rev], ..b1))
+}
+
+fn finish_block(b: Builder, term: Term) -> Builder {
+  blk = Block(id: b.cur_block_id, params: b.cur_params, insts: List.reverse(b.cur_insts_rev), term:)
+  Builder(
+    finished_blocks_rev: [blk, ..b.finished_blocks_rev],
+    cur_insts_rev: [],
+    terminated: True,
+    ..b,
+  )
+}
+
+fn start_block(b: Builder, bid: Int, params: List[Param]) -> Builder {
+  Builder(cur_block_id: bid, cur_params: params, cur_insts_rev: [], terminated: False, ..b)
+}
+
+fn expect_const_int(expr: Expr, ctx: String) -> Int fails FrontendError {
+  expr match {
+    Expr.IntLit(n) -> Int64.to_int(n)
+    _              -> fail FrontendError(message: "#{ctx} offset/lane must be an integer literal")
+  }
+}
+
+fn lower_expr(b: Builder, expr: Expr) -> (Int, Ty, Builder) fails FrontendError {
+  expr match {
+    Expr.IntLit(n) -> {
+      (v, b1) = emit_inst(b, Ty.Int, Op.Const(n))
+      (v, Ty.Int, b1)
+    }
+    Expr.FloatLit(f) -> {
+      bits = float_to_ieee754_bits(f)
+      (v, b1) = emit_inst(b, Ty.Float, Op.FConst(bits))
+      (v, Ty.Float, b1)
+    }
+    Expr.Float32Lit(f) -> {
+      bits = float_to_ieee754_f32_bits(f)
+      (v, b1) = emit_inst(b, Ty.Float32, Op.SConst(bits))
+      (v, Ty.Float32, b1)
+    }
+    Expr.Var(name) -> {
+      Map.get(b.env, name) match {
+        Some((v, ty)) -> (v, ty, b)
+        None          -> fail FrontendError(message: "undefined variable `#{name}`")
+      }
+    }
+    Expr.Neg(inner) -> {
+      (iv, ity, b1) = lower_expr(b, inner)
+      ity match {
+        Ty.Int -> {
+          (z, b2) = emit_inst(b1, Ty.Int, Op.Const(0))
+          (r, b3) = emit_inst(b2, Ty.Int, Op.Sub(z, iv))
+          (r, Ty.Int, b3)
+        }
+        Ty.Float -> {
+          (z, b2) = emit_inst(b1, Ty.Float, Op.FConst(0))
+          (r, b3) = emit_inst(b2, Ty.Float, Op.FSub(z, iv))
+          (r, Ty.Float, b3)
+        }
+        Ty.Float32 -> {
+          (z, b2) = emit_inst(b1, Ty.Float32, Op.SConst(0))
+          (r, b3) = emit_inst(b2, Ty.Float32, Op.SSub(z, iv))
+          (r, Ty.Float32, b3)
+        }
+        _ -> fail FrontendError(message: "unary `-` is not supported on vector types")
+      }
+    }
+    Expr.IfExpr(cond:, then_expr:, else_expr:) -> {
+      # Emela expression-level `if cond { a } else { b }` -> branchless CSEL for Int!
+      (cv, _, b1) = lower_expr(b, cond)
+      (tv, tty, b2) = lower_expr(b1, then_expr)
+      (fv, fty, b3) = lower_expr(b2, else_expr)
+      if tty != fty {
+        fail FrontendError(
+          message: "if-expression branch type mismatch: #{Ir.format_ty(tty)} vs #{Ir.format_ty(fty)}",
+        )
+      }
+      tty match {
+        Ty.Int -> {
+          (v, b4) = emit_inst(b3, Ty.Int, Op.Select(cond: cv, tval: tv, fval: fv))
+          (v, Ty.Int, b4)
+        }
+        _ -> fail FrontendError(
+          message: "if-expression currently supports Int/Int64 values (use statement if/else for other types)",
+        )
+      }
+    }
+    Expr.Tuple2(_, _) -> fail FrontendError(
+      message: "2-tuple `(a, b)` is only valid in function return position",
+    )
+    Expr.Bin(op:, lhs:, rhs:) -> {
+      (lv, lty, b1) = lower_expr(b, lhs)
+      (rv, rty, b2) = lower_expr(b1, rhs)
+      if lty != rty {
+        fail FrontendError(
+          message: "type mismatch in binary operator: #{Ir.format_ty(lty)} vs #{Ir.format_ty(rty)}",
+        )
+      }
+      lty match {
+        Ty.Int -> {
+          ir_op = op match {
+            BinOp.Add    -> Op.Add(lv, rv)
+            BinOp.Sub    -> Op.Sub(lv, rv)
+            BinOp.Mul    -> Op.Mul(lv, rv)
+            BinOp.Div    -> Op.Div(lv, rv)
+            BinOp.Rem    -> Op.Rem(lv, rv)
+            BinOp.Eq     -> Op.Eq(lv, rv)
+            BinOp.Ne     -> Op.Ne(lv, rv)
+            BinOp.Lt     -> Op.Lt(lv, rv)
+            BinOp.Le     -> Op.Le(lv, rv)
+            BinOp.Gt     -> Op.Gt(lv, rv)
+            BinOp.Ge     -> Op.Ge(lv, rv)
+            BinOp.BitAnd -> Op.BitAnd(lv, rv)
+            BinOp.BitOr  -> Op.BitOr(lv, rv)
+            BinOp.BitXor -> Op.BitXor(lv, rv)
+          }
+          (v, b3) = emit_inst(b2, Ty.Int, ir_op)
+          (v, Ty.Int, b3)
+        }
+        Ty.Float -> {
+          (res_ty, ir_op) = op match {
+            BinOp.Add -> (Ty.Float, Op.FAdd(lv, rv))
+            BinOp.Sub -> (Ty.Float, Op.FSub(lv, rv))
+            BinOp.Mul -> (Ty.Float, Op.FMul(lv, rv))
+            BinOp.Div -> (Ty.Float, Op.FDiv(lv, rv))
+            BinOp.Lt -> (Ty.Int, Op.FLt(lv, rv))
+            BinOp.Le -> (Ty.Int, Op.FLe(lv, rv))
+            BinOp.Gt -> (Ty.Int, Op.FGt(lv, rv))
+            BinOp.Ge -> (Ty.Int, Op.FGe(lv, rv))
+            _ -> fail FrontendError(message: "unsupported binary operator #{inspect(op)} for Float")
+          }
+          (v, b3) = emit_inst(b2, res_ty, ir_op)
+          (v, res_ty, b3)
+        }
+        Ty.Float32 -> {
+          (res_ty, ir_op) = op match {
+            BinOp.Add -> (Ty.Float32, Op.SAdd(lv, rv))
+            BinOp.Sub -> (Ty.Float32, Op.SSub(lv, rv))
+            BinOp.Mul -> (Ty.Float32, Op.SMul(lv, rv))
+            BinOp.Div -> (Ty.Float32, Op.SDiv(lv, rv))
+            BinOp.Lt -> (Ty.Int, Op.SLt(lv, rv))
+            BinOp.Le -> (Ty.Int, Op.SLe(lv, rv))
+            BinOp.Gt -> (Ty.Int, Op.SGt(lv, rv))
+            BinOp.Ge -> (Ty.Int, Op.SGe(lv, rv))
+            _ -> fail FrontendError(
+              message: "unsupported binary operator #{inspect(op)} for Float32",
+            )
+          }
+          (v, b3) = emit_inst(b2, res_ty, ir_op)
+          (v, res_ty, b3)
+        }
+        Ty.Vec2 -> {
+          ir_op = op match {
+            BinOp.Add -> Op.VAdd(lv, rv)
+            BinOp.Sub -> Op.VSub(lv, rv)
+            BinOp.Mul -> Op.VMul(lv, rv)
+            BinOp.Div -> Op.VDiv(lv, rv)
+            _ -> fail FrontendError(message: "unsupported binary operator #{inspect(op)} for Vec2")
+          }
+          (v, b3) = emit_inst(b2, Ty.Vec2, ir_op)
+          (v, Ty.Vec2, b3)
+        }
+        Ty.Vec4 -> {
+          ir_op = op match {
+            BinOp.Add -> Op.V4Add(lv, rv)
+            BinOp.Sub -> Op.V4Sub(lv, rv)
+            BinOp.Mul -> Op.V4Mul(lv, rv)
+            BinOp.Div -> Op.V4Div(lv, rv)
+            BinOp.BitAnd -> Op.V4And(lv, rv)
+            _ -> fail FrontendError(message: "unsupported binary operator #{inspect(op)} for Vec4")
+          }
+          (v, b3) = emit_inst(b2, Ty.Vec4, ir_op)
+          (v, Ty.Vec4, b3)
+        }
+      }
+    }
+    Expr.Call(callee:, args:) -> lower_call(b, callee, args)
+  }
+}
+
+fn normalize_builtin(name: String) -> String {
+  name match {
+    # Memory & prefetch
+    "Mem.load_f64"       -> "load_f64"
+    "Mem.store_f64"      -> "store_f64"
+    "Mem.load_f32"       -> "load_f32"
+    "Mem.store_f32"      -> "store_f32"
+    "Mem.load_i64"       -> "load_i64"
+    "Mem.store_i64"      -> "store_i64"
+    "Mem.load_i32"       -> "load_i32"
+    "Mem.store_i32"      -> "store_i32"
+    "Mem.load_f64_at"    -> "load_f64_at"
+    "Mem.store_f64_at"   -> "store_f64_at"
+    "Mem.load_i64_at"    -> "load_i64_at"
+    "Mem.store_i64_at"   -> "store_i64_at"
+    "Mem.prefetch_read"  -> "prefetch_read"
+    "Mem.prefetch_write" -> "prefetch_write"
+    # Scalar Float64 / Float32 / Int64
+    "Float.fma"          -> "fmadd"
+    "Float.sqrt"         -> "fsqrt"
+    "Float.floor"        -> "ffloor"
+    "Float.min"          -> "fmin"
+    "Float.from_int"     -> "i64_to_f64"
+    "Float.to_int"       -> "f64_to_i64"
+    "Float32.fma"        -> "smadd"
+    "Float32.floor"      -> "sfloor"
+    "Float32.min"        -> "smin"
+    "Float32.from_int"   -> "i64_to_f32"
+    "Float32.to_int"     -> "f32_to_i64"
+    "Float32.from_float" -> "f64_to_f32"
+    "Float32.to_float"   -> "f32_to_f64"
+    "Int64.sxtw"         -> "sxtw"
+    "Int64.select"       -> "select"
+    "Int64.cond_inc"     -> "cond_inc"
+    # Box & Grid predicates
+    "Box.contains3"      -> "in_box3"
+    "Grid.contains3"     -> "in_grid3"
+    "Box32.contains3"    -> "sin_box3"
+    "Grid32.contains3"   -> "sin_grid3"
+    # NEON 2D (Vec2)
+    "Simd2.load"         -> "vload"
+    "Simd2.store"        -> "vstore"
+    "Simd2.splat"        -> "vsplat"
+    "Simd2.pack"         -> "vpack"
+    "Simd2.lo"           -> "vlo"
+    "Simd2.hi"           -> "vhi"
+    "Simd2.add"          -> "vadd"
+    "Simd2.sub"          -> "vsub"
+    "Simd2.mul"          -> "vmul"
+    "Simd2.div"          -> "vdiv"
+    "Simd2.floor"        -> "vfloor"
+    "Simd2.min"          -> "vmin"
+    "Simd2.fma"          -> "vfma"
+    "Simd2.hadd"         -> "vhadd"
+    "Simd2.cmge"         -> "vcmge"
+    "Simd2.sub_i64"      -> "vsub_i64"
+    "Simd2.add_i64"      -> "vadd_i64"
+    "Simd2.hadd_i64"     -> "vhadd_i64"
+    "Simd2.store3"       -> "vstore3"
+    # NEON 4S (Vec4)
+    "Simd4.load"         -> "v4load"
+    "Simd4.store"        -> "v4store"
+    "Simd4.splat"        -> "v4splat"
+    "Simd4.add"          -> "v4add"
+    "Simd4.sub"          -> "v4sub"
+    "Simd4.mul"          -> "v4mul"
+    "Simd4.div"          -> "v4div"
+    "Simd4.floor"        -> "v4floor"
+    "Simd4.min"          -> "v4min"
+    "Simd4.fma"          -> "v4fma"
+    "Simd4.hmin"         -> "v4hmin"
+    "Simd4.hadd"         -> "v4hadd"
+    "Simd4.cmge"         -> "v4cmge"
+    "Simd4.and"          -> "v4and"
+    "Simd4.sub_i32"      -> "v4sub_i32"
+    "Simd4.add_i32"      -> "v4add_i32"
+    "Simd4.hadd_i32"     -> "v4hadd_i32"
+    "Simd4.to_i32"       -> "v4toi32"
+    "Simd4.lane_i32"     -> "v4lane_i32"
+    "Simd4.store4"       -> "v4store4"
+    other                -> other
+  }
+}
+
+fn lower_call(b: Builder, raw_callee: String, args: List[Expr]) -> (Int, Ty, Builder)
+  fails FrontendError {
+  callee = normalize_builtin(raw_callee)
+  callee match {
+    "load_f64" -> {
+      args match {
+        [ptr_e, off_e] -> {
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          off = expect_const_int(off_e, "load_f64")
+          (v, b2) = emit_inst(b1, Ty.Float, Op.LoadF64(base: pv, offset: off))
+          (v, Ty.Float, b2)
+        }
+        _ -> fail FrontendError(message: "load_f64 expects (ptr, offset)")
+      }
+    }
+    "store_f64" -> {
+      args match {
+        [ptr_e, off_e, val_e] -> {
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          off = expect_const_int(off_e, "store_f64")
+          (vv, _, b2) = lower_expr(b1, val_e)
+          (v, b3) = emit_inst(b2, Ty.Int, Op.StoreF64(base: pv, offset: off, val: vv))
+          (v, Ty.Int, b3)
+        }
+        _ -> fail FrontendError(message: "store_f64 expects (ptr, offset, val)")
+      }
+    }
+    "load_f32" -> {
+      args match {
+        [ptr_e, off_e] -> {
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          off = expect_const_int(off_e, "load_f32")
+          (v, b2) = emit_inst(b1, Ty.Float32, Op.LoadF32(base: pv, offset: off))
+          (v, Ty.Float32, b2)
+        }
+        _ -> fail FrontendError(message: "load_f32 expects (ptr, offset)")
+      }
+    }
+    "store_f32" -> {
+      args match {
+        [ptr_e, off_e, val_e] -> {
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          off = expect_const_int(off_e, "store_f32")
+          (vv, _, b2) = lower_expr(b1, val_e)
+          (v, b3) = emit_inst(b2, Ty.Int, Op.StoreF32(base: pv, offset: off, val: vv))
+          (v, Ty.Int, b3)
+        }
+        _ -> fail FrontendError(message: "store_f32 expects (ptr, offset, val)")
+      }
+    }
+    "load_i64" -> {
+      args match {
+        [ptr_e, off_e] -> {
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          off = expect_const_int(off_e, "load_i64")
+          (v, b2) = emit_inst(b1, Ty.Int, Op.LoadI64(base: pv, offset: off))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "load_i64 expects (ptr, offset)")
+      }
+    }
+    "store_i64" -> {
+      args match {
+        [ptr_e, off_e, val_e] -> {
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          off = expect_const_int(off_e, "store_i64")
+          (vv, _, b2) = lower_expr(b1, val_e)
+          (v, b3) = emit_inst(b2, Ty.Int, Op.StoreI64(base: pv, offset: off, val: vv))
+          (v, Ty.Int, b3)
+        }
+        _ -> fail FrontendError(message: "store_i64 expects (ptr, offset, val)")
+      }
+    }
+    "load_i32" -> {
+      args match {
+        [ptr_e, off_e] -> {
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          off = expect_const_int(off_e, "load_i32")
+          (v, b2) = emit_inst(b1, Ty.Int, Op.LoadI32(base: pv, offset: off))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "load_i32 expects (ptr, offset)")
+      }
+    }
+    "store_i32" -> {
+      args match {
+        [ptr_e, off_e, val_e] -> {
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          off = expect_const_int(off_e, "store_i32")
+          (vv, _, b2) = lower_expr(b1, val_e)
+          (v, b3) = emit_inst(b2, Ty.Int, Op.StoreI32(base: pv, offset: off, val: vv))
+          (v, Ty.Int, b3)
+        }
+        _ -> fail FrontendError(message: "store_i32 expects (ptr, offset, val)")
+      }
+    }
+    "prefetch_read" -> {
+      args match {
+        [pe] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          (v, b2) = emit_inst(b1, Ty.Int, Op.PrefetchRead(base: pv))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "prefetch_read expects (ptr)")
+      }
+    }
+    "prefetch_write" -> {
+      args match {
+        [pe] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          (v, b2) = emit_inst(b1, Ty.Int, Op.PrefetchWrite(base: pv))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "prefetch_write expects (ptr)")
+      }
+    }
+    "fmadd" -> {
+      args match {
+        [ae, be, ce] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (cv, _, b3) = lower_expr(b2, ce)
+          (v, b4) = emit_inst(b3, Ty.Float, Op.FMAdd(av, bv, cv))
+          (v, Ty.Float, b4)
+        }
+        _ -> fail FrontendError(message: "fmadd expects (a, b, c)")
+      }
+    }
+    "fsqrt" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Float, Op.FSqrt(xv))
+          (v, Ty.Float, b2)
+        }
+        _ -> fail FrontendError(message: "fsqrt expects (x)")
+      }
+    }
+    "ffloor" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Float, Op.FFloor(xv))
+          (v, Ty.Float, b2)
+        }
+        _ -> fail FrontendError(message: "ffloor expects (x)")
+      }
+    }
+    "fmin" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Float, Op.FMin(av, bv))
+          (v, Ty.Float, b3)
+        }
+        _ -> fail FrontendError(message: "fmin expects (a, b)")
+      }
+    }
+    "sxtw" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Int, Op.Sxtw(xv))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "sxtw expects (x)")
+      }
+    }
+    "i64_to_f64" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Float, Op.I64ToF64(xv))
+          (v, Ty.Float, b2)
+        }
+        _ -> fail FrontendError(message: "i64_to_f64 expects (x)")
+      }
+    }
+    "f64_to_i64" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Int, Op.F64ToI64(xv))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "f64_to_i64 expects (x)")
+      }
+    }
+    "smadd" -> {
+      args match {
+        [ae, be, ce] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (cv, _, b3) = lower_expr(b2, ce)
+          (v, b4) = emit_inst(b3, Ty.Float32, Op.SMAdd(av, bv, cv))
+          (v, Ty.Float32, b4)
+        }
+        _ -> fail FrontendError(message: "Float32.fma expects (a, b, c)")
+      }
+    }
+    "sfloor" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Float32, Op.SFloor(xv))
+          (v, Ty.Float32, b2)
+        }
+        _ -> fail FrontendError(message: "Float32.floor expects (x)")
+      }
+    }
+    "smin" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Float32, Op.SMin(av, bv))
+          (v, Ty.Float32, b3)
+        }
+        _ -> fail FrontendError(message: "Float32.min expects (a, b)")
+      }
+    }
+    "i64_to_f32" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Float32, Op.I64ToF32(xv))
+          (v, Ty.Float32, b2)
+        }
+        _ -> fail FrontendError(message: "Float32.from_int expects (x)")
+      }
+    }
+    "f32_to_i64" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Int, Op.F32ToI64(xv))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "Float32.to_int expects (x)")
+      }
+    }
+    "f64_to_f32" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Float32, Op.F64ToF32(xv))
+          (v, Ty.Float32, b2)
+        }
+        _ -> fail FrontendError(message: "Float32.from_float expects (x)")
+      }
+    }
+    "f32_to_f64" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Float, Op.F32ToF64(xv))
+          (v, Ty.Float, b2)
+        }
+        _ -> fail FrontendError(message: "Float32.to_float expects (x)")
+      }
+    }
+    "select" -> {
+      args match {
+        [ce, te, fe] -> {
+          (cv, _, b1) = lower_expr(b, ce)
+          (tv, _, b2) = lower_expr(b1, te)
+          (fv, _, b3) = lower_expr(b2, fe)
+          (v, b4) = emit_inst(b3, Ty.Int, Op.Select(cond: cv, tval: tv, fval: fv))
+          (v, Ty.Int, b4)
+        }
+        _ -> fail FrontendError(message: "select expects (cond, tval, fval)")
+      }
+    }
+    "cond_inc" -> {
+      args match {
+        [be, ce] -> {
+          (bv, _, b1) = lower_expr(b, be)
+          (cv, _, b2) = lower_expr(b1, ce)
+          (v, b3) = emit_inst(b2, Ty.Int, Op.CondInc(base: bv, cond: cv))
+          (v, Ty.Int, b3)
+        }
+        _ -> fail FrontendError(message: "cond_inc expects (base, cond)")
+      }
+    }
+    "load_f64_at" -> {
+      args match {
+        [pe, ie] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          (iv, _, b2) = lower_expr(b1, ie)
+          (v, b3) = emit_inst(b2, Ty.Float, Op.LoadF64Idx(base: pv, idx: iv))
+          (v, Ty.Float, b3)
+        }
+        _ -> fail FrontendError(message: "load_f64_at expects (base, idx)")
+      }
+    }
+    "store_f64_at" -> {
+      args match {
+        [pe, ie, ve] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          (iv, _, b2) = lower_expr(b1, ie)
+          (vv, _, b3) = lower_expr(b2, ve)
+          (v, b4) = emit_inst(b3, Ty.Int, Op.StoreF64Idx(base: pv, idx: iv, val: vv))
+          (v, Ty.Int, b4)
+        }
+        _ -> fail FrontendError(message: "store_f64_at expects (base, idx, val)")
+      }
+    }
+    "load_i64_at" -> {
+      args match {
+        [pe, ie] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          (iv, _, b2) = lower_expr(b1, ie)
+          (v, b3) = emit_inst(b2, Ty.Int, Op.LoadI64Idx(base: pv, idx: iv))
+          (v, Ty.Int, b3)
+        }
+        _ -> fail FrontendError(message: "load_i64_at expects (base, idx)")
+      }
+    }
+    "store_i64_at" -> {
+      args match {
+        [pe, ie, ve] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          (iv, _, b2) = lower_expr(b1, ie)
+          (vv, _, b3) = lower_expr(b2, ve)
+          (v, b4) = emit_inst(b3, Ty.Int, Op.StoreI64Idx(base: pv, idx: iv, val: vv))
+          (v, Ty.Int, b4)
+        }
+        _ -> fail FrontendError(message: "store_i64_at expects (base, idx, val)")
+      }
+    }
+    # NEON 2D (Vec2)
+    "vload" -> {
+      args match {
+        [pe, oe] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          off = expect_const_int(oe, "vload")
+          (v, b2) = emit_inst(b1, Ty.Vec2, Op.VLoad(base: pv, offset: off))
+          (v, Ty.Vec2, b2)
+        }
+        _ -> fail FrontendError(message: "vload expects (ptr, offset)")
+      }
+    }
+    "vstore" -> {
+      args match {
+        [pe, oe, ve] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          off = expect_const_int(oe, "vstore")
+          (vv, _, b2) = lower_expr(b1, ve)
+          (v, b3) = emit_inst(b2, Ty.Int, Op.VStore(base: pv, offset: off, val: vv))
+          (v, Ty.Int, b3)
+        }
+        _ -> fail FrontendError(message: "vstore expects (ptr, offset, vec)")
+      }
+    }
+    "vsplat" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Vec2, Op.VSplat(xv))
+          (v, Ty.Vec2, b2)
+        }
+        _ -> fail FrontendError(message: "vsplat expects (x)")
+      }
+    }
+    "vpack" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec2, Op.VPack(av, bv))
+          (v, Ty.Vec2, b3)
+        }
+        _ -> fail FrontendError(message: "vpack expects (a, b)")
+      }
+    }
+    "vlo" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Float, Op.VLo(vv))
+          (v, Ty.Float, b2)
+        }
+        _ -> fail FrontendError(message: "vlo expects (v)")
+      }
+    }
+    "vhi" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Float, Op.VHi(vv))
+          (v, Ty.Float, b2)
+        }
+        _ -> fail FrontendError(message: "vhi expects (v)")
+      }
+    }
+    "vadd" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec2, Op.VAdd(av, bv))
+          (v, Ty.Vec2, b3)
+        }
+        _ -> fail FrontendError(message: "vadd expects (a, b)")
+      }
+    }
+    "vsub" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec2, Op.VSub(av, bv))
+          (v, Ty.Vec2, b3)
+        }
+        _ -> fail FrontendError(message: "vsub expects (a, b)")
+      }
+    }
+    "vmul" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec2, Op.VMul(av, bv))
+          (v, Ty.Vec2, b3)
+        }
+        _ -> fail FrontendError(message: "vmul expects (a, b)")
+      }
+    }
+    "vdiv" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec2, Op.VDiv(av, bv))
+          (v, Ty.Vec2, b3)
+        }
+        _ -> fail FrontendError(message: "vdiv expects (a, b)")
+      }
+    }
+    "vfloor" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Vec2, Op.VFloor(vv))
+          (v, Ty.Vec2, b2)
+        }
+        _ -> fail FrontendError(message: "vfloor expects (v)")
+      }
+    }
+    "vmin" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec2, Op.VMin(av, bv))
+          (v, Ty.Vec2, b3)
+        }
+        _ -> fail FrontendError(message: "Simd2.min expects (a, b)")
+      }
+    }
+    "vfma" -> {
+      args match {
+        [acce, ae, be] -> {
+          (accv, _, b1) = lower_expr(b, acce)
+          (av, _, b2) = lower_expr(b1, ae)
+          (bv, _, b3) = lower_expr(b2, be)
+          (v, b4) = emit_inst(b3, Ty.Vec2, Op.VFma(acc: accv, lhs: av, rhs: bv))
+          (v, Ty.Vec2, b4)
+        }
+        _ -> fail FrontendError(message: "vfma expects (acc, a, b)")
+      }
+    }
+    "vhadd" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Float, Op.VHAdd(vv))
+          (v, Ty.Float, b2)
+        }
+        _ -> fail FrontendError(message: "vhadd expects (v)")
+      }
+    }
+    "vcmge" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec2, Op.VCmge(av, bv))
+          (v, Ty.Vec2, b3)
+        }
+        _ -> fail FrontendError(message: "vcmge expects (a, b)")
+      }
+    }
+    "vsub_i64" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec2, Op.VSubI64(av, bv))
+          (v, Ty.Vec2, b3)
+        }
+        _ -> fail FrontendError(message: "vsub_i64 expects (a, b)")
+      }
+    }
+    "vadd_i64" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec2, Op.VAddI64(av, bv))
+          (v, Ty.Vec2, b3)
+        }
+        _ -> fail FrontendError(message: "vadd_i64 expects (a, b)")
+      }
+    }
+    "vhadd_i64" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Int, Op.VHAddI64(vv))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "vhadd_i64 expects (v)")
+      }
+    }
+    "vstore3" -> {
+      args match {
+        [pe, oe, xe, ye, ze] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          off = expect_const_int(oe, "vstore3")
+          (xv, _, b2) = lower_expr(b1, xe)
+          (yv, _, b3) = lower_expr(b2, ye)
+          (zv, _, b4) = lower_expr(b3, ze)
+          (v, b5) = emit_inst(b4, Ty.Int, Op.VStore3(base: pv, offset: off, vx: xv, vy: yv, vz: zv))
+          (v, Ty.Int, b5)
+        }
+        _ -> fail FrontendError(message: "vstore3 expects (ptr, offset, vx, vy, vz)")
+      }
+    }
+    # NEON 4S (Vec4)
+    "v4load" -> {
+      args match {
+        [pe, oe] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          off = expect_const_int(oe, "Simd4.load")
+          (v, b2) = emit_inst(b1, Ty.Vec4, Op.V4Load(base: pv, offset: off))
+          (v, Ty.Vec4, b2)
+        }
+        _ -> fail FrontendError(message: "Simd4.load expects (ptr, offset)")
+      }
+    }
+    "v4store" -> {
+      args match {
+        [pe, oe, ve] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          off = expect_const_int(oe, "Simd4.store")
+          (vv, _, b2) = lower_expr(b1, ve)
+          (v, b3) = emit_inst(b2, Ty.Int, Op.V4Store(base: pv, offset: off, val: vv))
+          (v, Ty.Int, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.store expects (ptr, offset, vec)")
+      }
+    }
+    "v4splat" -> {
+      args match {
+        [xe] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (v, b2) = emit_inst(b1, Ty.Vec4, Op.V4Splat(xv))
+          (v, Ty.Vec4, b2)
+        }
+        _ -> fail FrontendError(message: "Simd4.splat expects (x)")
+      }
+    }
+    "v4add" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec4, Op.V4Add(av, bv))
+          (v, Ty.Vec4, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.add expects (a, b)")
+      }
+    }
+    "v4sub" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec4, Op.V4Sub(av, bv))
+          (v, Ty.Vec4, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.sub expects (a, b)")
+      }
+    }
+    "v4mul" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec4, Op.V4Mul(av, bv))
+          (v, Ty.Vec4, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.mul expects (a, b)")
+      }
+    }
+    "v4div" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec4, Op.V4Div(av, bv))
+          (v, Ty.Vec4, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.div expects (a, b)")
+      }
+    }
+    "v4floor" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Vec4, Op.V4Floor(vv))
+          (v, Ty.Vec4, b2)
+        }
+        _ -> fail FrontendError(message: "Simd4.floor expects (v)")
+      }
+    }
+    "v4min" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec4, Op.V4Min(av, bv))
+          (v, Ty.Vec4, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.min expects (a, b)")
+      }
+    }
+    "v4fma" -> {
+      args match {
+        [acce, ae, be] -> {
+          (accv, _, b1) = lower_expr(b, acce)
+          (av, _, b2) = lower_expr(b1, ae)
+          (bv, _, b3) = lower_expr(b2, be)
+          (v, b4) = emit_inst(b3, Ty.Vec4, Op.V4Fma(acc: accv, lhs: av, rhs: bv))
+          (v, Ty.Vec4, b4)
+        }
+        _ -> fail FrontendError(message: "Simd4.fma expects (acc, a, b)")
+      }
+    }
+    "v4hmin" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Float32, Op.V4HMin(vv))
+          (v, Ty.Float32, b2)
+        }
+        _ -> fail FrontendError(message: "Simd4.hmin expects (v)")
+      }
+    }
+    "v4hadd" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Float32, Op.V4HAdd(vv))
+          (v, Ty.Float32, b2)
+        }
+        _ -> fail FrontendError(message: "Simd4.hadd expects (v)")
+      }
+    }
+    "v4cmge" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec4, Op.V4Cmge(av, bv))
+          (v, Ty.Vec4, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.cmge expects (a, b)")
+      }
+    }
+    "v4and" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec4, Op.V4And(av, bv))
+          (v, Ty.Vec4, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.and expects (a, b)")
+      }
+    }
+    "v4sub_i32" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec4, Op.V4SubI32(av, bv))
+          (v, Ty.Vec4, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.sub_i32 expects (a, b)")
+      }
+    }
+    "v4add_i32" -> {
+      args match {
+        [ae, be] -> {
+          (av, _, b1) = lower_expr(b, ae)
+          (bv, _, b2) = lower_expr(b1, be)
+          (v, b3) = emit_inst(b2, Ty.Vec4, Op.V4AddI32(av, bv))
+          (v, Ty.Vec4, b3)
+        }
+        _ -> fail FrontendError(message: "Simd4.add_i32 expects (a, b)")
+      }
+    }
+    "v4hadd_i32" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Int, Op.V4HAddI32(vv))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "Simd4.hadd_i32 expects (v)")
+      }
+    }
+    "v4toi32" -> {
+      args match {
+        [ve] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          (v, b2) = emit_inst(b1, Ty.Vec4, Op.V4ToI32(vv))
+          (v, Ty.Vec4, b2)
+        }
+        _ -> fail FrontendError(message: "Simd4.to_i32 expects (v)")
+      }
+    }
+    "v4lane_i32" -> {
+      args match {
+        [ve, le] -> {
+          (vv, _, b1) = lower_expr(b, ve)
+          lane = expect_const_int(le, "Simd4.lane_i32")
+          (v, b2) = emit_inst(b1, Ty.Int, Op.V4LaneI32(vv, lane))
+          (v, Ty.Int, b2)
+        }
+        _ -> fail FrontendError(message: "Simd4.lane_i32 expects (v, lane)")
+      }
+    }
+    "v4store4" -> {
+      args match {
+        [pe, oe, xe, ye, ze, we] -> {
+          (pv, _, b1) = lower_expr(b, pe)
+          off = expect_const_int(oe, "Simd4.store4")
+          (xv, _, b2) = lower_expr(b1, xe)
+          (yv, _, b3) = lower_expr(b2, ye)
+          (zv, _, b4) = lower_expr(b3, ze)
+          (wv, _, b5) = lower_expr(b4, we)
+          (v, b6) = emit_inst(
+            b5,
+            Ty.Int,
+            Op.V4Store4(base: pv, offset: off, vx: xv, vy: yv, vz: zv, vw: wv),
+          )
+          (v, Ty.Int, b6)
+        }
+        _ -> fail FrontendError(message: "Simd4.store4 expects (ptr, offset, vx, vy, vz, vw)")
+      }
+    }
+    # Box & Grid predicates (f64 & f32)
+    "in_box3" -> {
+      args match {
+        [xe, ye, ze, loe, hie] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (yv, _, b2) = lower_expr(b1, ye)
+          (zv, _, b3) = lower_expr(b2, ze)
+          (lov, _, b4) = lower_expr(b3, loe)
+          (hiv, _, b5) = lower_expr(b4, hie)
+          (v, b6) = emit_inst(b5, Ty.Int, Op.InBox3(x: xv, y: yv, z: zv, lo: lov, hi: hiv))
+          (v, Ty.Int, b6)
+        }
+        _ -> fail FrontendError(message: "Box.contains3 expects (x, y, z, lo, hi)")
+      }
+    }
+    "in_grid3" -> {
+      args match {
+        [fxe, fye, fze, ze, nxe, nye, nze] -> {
+          (fxv, _, b1) = lower_expr(b, fxe)
+          (fyv, _, b2) = lower_expr(b1, fye)
+          (fzv, _, b3) = lower_expr(b2, fze)
+          (zv, _, b4) = lower_expr(b3, ze)
+          (nxv, _, b5) = lower_expr(b4, nxe)
+          (nyv, _, b6) = lower_expr(b5, nye)
+          (nzv, _, b7) = lower_expr(b6, nze)
+          (v, b8) = emit_inst(
+            b7,
+            Ty.Int,
+            Op.InGrid3(fx: fxv, fy: fyv, fz: fzv, zero: zv, nx: nxv, ny: nyv, nz: nzv),
+          )
+          (v, Ty.Int, b8)
+        }
+        _ -> fail FrontendError(message: "Grid.contains3 expects (fx, fy, fz, zero, nx, ny, nz)")
+      }
+    }
+    "sin_box3" -> {
+      args match {
+        [xe, ye, ze, loe, hie] -> {
+          (xv, _, b1) = lower_expr(b, xe)
+          (yv, _, b2) = lower_expr(b1, ye)
+          (zv, _, b3) = lower_expr(b2, ze)
+          (lov, _, b4) = lower_expr(b3, loe)
+          (hiv, _, b5) = lower_expr(b4, hie)
+          (v, b6) = emit_inst(b5, Ty.Int, Op.SInBox3(x: xv, y: yv, z: zv, lo: lov, hi: hiv))
+          (v, Ty.Int, b6)
+        }
+        _ -> fail FrontendError(message: "Box32.contains3 expects (x, y, z, lo, hi)")
+      }
+    }
+    "sin_grid3" -> {
+      args match {
+        [fxe, fye, fze, ze, nxe, nye, nze] -> {
+          (fxv, _, b1) = lower_expr(b, fxe)
+          (fyv, _, b2) = lower_expr(b1, fye)
+          (fzv, _, b3) = lower_expr(b2, fze)
+          (zv, _, b4) = lower_expr(b3, ze)
+          (nxv, _, b5) = lower_expr(b4, nxe)
+          (nyv, _, b6) = lower_expr(b5, nye)
+          (nzv, _, b7) = lower_expr(b6, nze)
+          (v, b8) = emit_inst(
+            b7,
+            Ty.Int,
+            Op.SInGrid3(fx: fxv, fy: fyv, fz: fzv, zero: zv, nx: nxv, ny: nyv, nz: nzv),
+          )
+          (v, Ty.Int, b8)
+        }
+        _ -> fail FrontendError(message: "Grid32.contains3 expects (fx, fy, fz, zero, nx, ny, nz)")
+      }
+    }
+    _ -> {
+      ret_ty = Map.get(b.fn_sigs, callee) |> Option.or(Ty.Int)
+      (rev_arg_vs, b1) = List.fold(args, ([], b), |st, ae| {
+        (vs, cur_b) = st
+        (av, _, next_b) = lower_expr(cur_b, ae)
+        ([av, ..vs], next_b)
+      })
+      (v, b2) = emit_inst(b1, ret_ty, Op.Call(callee:, args: List.reverse(rev_arg_vs)))
+      (v, ret_ty, b2)
+    }
+  }
+}
+
+fn env_vals_for(env: Map[String, (Int, Ty)], names: List[String]) -> List[Int] {
+  List.map(
+    names,
+    |n| Map.get(env, n) match {
+      Some((v, _)) -> v
+      None         -> 0
+    },
+  )
+}
+
+fn alloc_params_for(
+  b: Builder,
+  names: List[String],
+) -> (List[Param], Map[String, (Int, Ty)], Builder) {
+  (rev_params, env1, b1) = List.fold(names, ([], b.env, b), |st, name| {
+    (ps, e, cur_b) = st
+    ty = Map.get(cur_b.env, name) match {
+      Some((_, t)) -> t
+      None         -> Ty.Int
+    }
+    (v, next_b) = fresh_val(cur_b)
+    ([Param(id: v, ty:), ..ps], Map.insert(e, name, (v, ty)), next_b)
+  })
+  (List.reverse(rev_params), env1, b1)
+}
+
+fn lower_stmts(b: Builder, stmts: List[Stmt]) -> Builder fails FrontendError {
+  List.fold(stmts, b, |cur_b, stmt| {
+    if cur_b.terminated {
+      cur_b
+    } else {
+      lower_stmt(cur_b, stmt)
+    }
+  })
+}
+
+fn lower_stmt(b: Builder, stmt: Stmt) -> Builder fails FrontendError {
+  stmt match {
+    Stmt.Bind(name:, ty:, value:) -> {
+      (v, vty, b1) = lower_expr(b, value)
+      ty match {
+        Some(expected_ty) -> {
+          if vty != expected_ty {
+            fail FrontendError(
+              message: "`#{name}` declared #{Ir.format_ty(expected_ty)} but initialized with #{Ir.format_ty(vty)}",
+            )
+          }
+        }
+        None -> ()
+      }
+      Builder(env: Map.insert(b1.env, name, (v, vty)), ..b1)
+    }
+    Stmt.BindTuple3(a:, b: bn, c:, value:) -> {
+      value match {
+        Expr.Call(callee:, args:) -> {
+          (ptr_e, off) = (callee, args) match {
+            ("Simd2.load3", [pe]) -> (pe, 0)
+            ("Simd2.load3", [pe, oe]) -> (pe, expect_const_int(oe, "Simd2.load3"))
+            _ -> fail FrontendError(message: "3-tuple binding expects Simd2.load3(ptr[, offset])")
+          }
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          (t0, b2) = emit_inst(b1, Ty.Float, Op.LoadF64(base: pv, offset: off))
+          (t1, b3) = emit_inst(b2, Ty.Float, Op.LoadF64(base: pv, offset: off + 24))
+          (vx, b4) = emit_inst(b3, Ty.Vec2, Op.VPack(t0, t1))
+          (t2, b5) = emit_inst(b4, Ty.Float, Op.LoadF64(base: pv, offset: off + 8))
+          (t3, b6) = emit_inst(b5, Ty.Float, Op.LoadF64(base: pv, offset: off + 32))
+          (vy, b7) = emit_inst(b6, Ty.Vec2, Op.VPack(t2, t3))
+          (t4, b8) = emit_inst(b7, Ty.Float, Op.LoadF64(base: pv, offset: off + 16))
+          (t5, b9) = emit_inst(b8, Ty.Float, Op.LoadF64(base: pv, offset: off + 40))
+          (vz, b10) = emit_inst(b9, Ty.Vec2, Op.VPack(t4, t5))
+          e1 = Map.insert(
+            Map.insert(Map.insert(b10.env, a, (vx, Ty.Vec2)), bn, (vy, Ty.Vec2)),
+            c,
+            (vz, Ty.Vec2),
+          )
+          Builder(env: e1, ..b10)
+        }
+        _ -> fail FrontendError(message: "3-tuple binding expects Simd2.load3(ptr[, offset])")
+      }
+    }
+    Stmt.BindTuple4(a:, b: bn, c:, d:, value:) -> {
+      value match {
+        Expr.Call(callee:, args:) -> {
+          (ptr_e, off) = (callee, args) match {
+            ("Simd4.load4", [pe]) -> (pe, 0)
+            ("Simd4.load4", [pe, oe]) -> (pe, expect_const_int(oe, "Simd4.load4"))
+            _ -> fail FrontendError(message: "4-tuple binding expects Simd4.load4(ptr[, offset])")
+          }
+          (pv, _, b1) = lower_expr(b, ptr_e)
+          (vx, b2) = emit_inst(b1, Ty.Vec4, Op.V4Load4Lane(base: pv, offset: off, lane: 0))
+          (vy, b3) = emit_inst(b2, Ty.Vec4, Op.V4Load4Lane(base: pv, offset: off, lane: 1))
+          (vz, b4) = emit_inst(b3, Ty.Vec4, Op.V4Load4Lane(base: pv, offset: off, lane: 2))
+          (vw, b5) = emit_inst(b4, Ty.Vec4, Op.V4Load4Lane(base: pv, offset: off, lane: 3))
+          e1 = Map.insert(
+            Map.insert(
+              Map.insert(Map.insert(b5.env, a, (vx, Ty.Vec4)), bn, (vy, Ty.Vec4)),
+              c,
+              (vz, Ty.Vec4),
+            ),
+            d,
+            (vw, Ty.Vec4),
+          )
+          Builder(env: e1, ..b5)
+        }
+        _ -> fail FrontendError(message: "4-tuple binding expects Simd4.load4(ptr[, offset])")
+      }
+    }
+    Stmt.Return(expr) -> {
+      (v, _, b1) = lower_expr(b, expr)
+      finish_block(b1, Term.Ret(v))
+    }
+    Stmt.Return2(e1, e2) -> {
+      (v1, _, b1) = lower_expr(b, e1)
+      (v2, _, b2) = lower_expr(b1, e2)
+      finish_block(b2, Term.Ret2(v1, v2))
+    }
+    Stmt.ExprStmt(expr) -> {
+      (_, _, b1) = lower_expr(b, expr)
+      b1
+    }
+    Stmt.While(cond:, body:) -> {
+      # Bottom-tested loop inversion: guard once before entry, then test at the bottom of
+      # body_id so the hot back-edge is a single conditional branch `cmp; b.cond L_body`.
+      mut_set = mutated_vars_in_stmts(body, Set.empty())
+      loop_vars = List.filter(Set.to_list(mut_set), |n| Map.contains(b.env, n))
+      pre_env = b.env
+      init_args = env_vals_for(pre_env, loop_vars)
+
+      (guard_cond, _, b1) = lower_expr(b, cond)
+      (body_id, b2) = fresh_block_id(b1)
+      (after_id, b3) = fresh_block_id(b2)
+      (body_params, body_env, b4) = alloc_params_for(Builder(env: pre_env, ..b3), loop_vars)
+
+      b5 = finish_block(
+        b4,
+        Term.Branch(
+          cond: guard_cond,
+          then_target: body_id,
+          then_args: init_args,
+          else_target: after_id,
+          else_args: init_args,
+        ),
+      )
+
+      b6 = Builder(env: body_env, ..start_block(b5, body_id, body_params))
+      b7 = lower_stmts(b6, body)
+      b8 = if b7.terminated {
+        b7
+      } else {
+        (back_cond, _, b7c) = lower_expr(b7, cond)
+        back_args = env_vals_for(b7c.env, loop_vars)
+        finish_block(
+          b7c,
+          Term.Branch(
+            cond: back_cond,
+            then_target: body_id,
+            then_args: back_args,
+            else_target: after_id,
+            else_args: back_args,
+          ),
+        )
+      }
+
+      (after_params, after_env, b9) = alloc_params_for(Builder(env: pre_env, ..b8), loop_vars)
+      Builder(env: after_env, ..start_block(b9, after_id, after_params))
+    }
+    Stmt.If(cond:, then_body:, else_body:) -> {
+      mut_set = mutated_vars_in_stmts(else_body, mutated_vars_in_stmts(then_body, Set.empty()))
+      join_vars = List.filter(Set.to_list(mut_set), |n| Map.contains(b.env, n))
+      pre_env = b.env
+
+      (cond_v, _, b1) = lower_expr(b, cond)
+      (then_id, b2) = fresh_block_id(b1)
+      (else_id, b3) = fresh_block_id(b2)
+      (join_id, b4) = fresh_block_id(b3)
+
+      b5 = finish_block(
+        b4,
+        Term.Branch(
+          cond: cond_v,
+          then_target: then_id,
+          then_args: [],
+          else_target: else_id,
+          else_args: [],
+        ),
+      )
+
+      b6 = Builder(env: pre_env, ..start_block(b5, then_id, []))
+      b7 = lower_stmts(b6, then_body)
+      then_reaches = b7.terminated == False
+      b8 = if then_reaches {
+        finish_block(b7, Term.Jump(target: join_id, args: env_vals_for(b7.env, join_vars)))
+      } else {
+        b7
+      }
+
+      b9 = Builder(env: pre_env, ..start_block(b8, else_id, []))
+      b10 = lower_stmts(b9, else_body)
+      else_reaches = b10.terminated == False
+      b11 = if else_reaches {
+        finish_block(b10, Term.Jump(target: join_id, args: env_vals_for(b10.env, join_vars)))
+      } else {
+        b10
+      }
+
+      if then_reaches || else_reaches {
+        b12 = Builder(env: pre_env, ..b11)
+        (join_params, join_env, b13) = alloc_params_for(b12, join_vars)
+        Builder(env: join_env, ..start_block(b13, join_id, join_params))
+      } else {
+        Builder(terminated: True, ..b11)
+      }
+    }
+  }
+}
+
+fn lower_fn(fn_sigs: Map[String, Ty], decl: FnDecl) -> Func fails FrontendError {
+  (rev_params, init_env, next_v) = List.fold(decl.params, ([], Map.empty(), 0), |st, pair| {
+    (ps, e, v) = st
+    (name, ty) = pair
+    ([Param(id: v, ty:), ..ps], Map.insert(e, name, (v, ty)), v + 1)
+  })
+  init_builder = Builder(
+    fn_sigs:,
+    next_val: next_v,
+    next_block: 1,
+    cur_block_id: 0,
+    cur_params: [],
+    cur_insts_rev: [],
+    finished_blocks_rev: [],
+    env: init_env,
+    terminated: False,
+  )
+  body_with_ret = rewrite_tail_return(decl.body)
+  b1 = lower_stmts(init_builder, body_with_ret)
+  b2 = if b1.terminated {
+    b1
+  } else {
+    fail FrontendError(
+      message: "function `#{decl.name}` may fall through without returning a value",
+    )
+  }
+  Func(
+    name: decl.name,
+    params: List.reverse(rev_params),
+    ret_ty: decl.ret_ty,
+    blocks: List.reverse(b2.finished_blocks_rev),
+  )
+}
+
+pub fn compile_source(source: String) -> Module fails FrontendError {
+  tokens = lex_loop(String.chars(source), [])
+  decls = parse_program(tokens, [])
+  fn_sigs = List.fold(decls, Map.empty(), |m, d| Map.insert(m, d.name, d.ret_ty))
+  funcs = List.map(decls, |d| lower_fn(fn_sigs, d))
+  Module(funcs:)
+}

@@ -1,0 +1,257 @@
+# AArch64 machine-instruction peephole optimizer:
+# - Jump-to-jump threading (eliminates empty edge trampolines)
+# - Fallthrough branch elimination (removes `b L` right before `L:`)
+# - Conditional branch inversion (`b.cond L1; b L2; L1:` -> `b.!cond L2; L1:`)
+# - Redundant register-to-register self-move elimination
+# - Unreferenced label cleanup
+
+import Arm64.{Arm64Func, Arm64Inst, Cond}
+import Std.Map.{Map}
+import Std.Set.{Set}
+
+pub fn invert_cond(c: Cond) -> Cond {
+  c match {
+    Cond.Eq -> Cond.Ne
+    Cond.Ne -> Cond.Eq
+    Cond.Lt -> Cond.Ge
+    Cond.Ge -> Cond.Lt
+    Cond.Gt -> Cond.Le
+    Cond.Le -> Cond.Gt
+    Cond.Mi -> Cond.Pl
+    Cond.Pl -> Cond.Mi
+    Cond.Ls -> Cond.Hi
+    Cond.Hi -> Cond.Ls
+  }
+}
+
+fn build_trampoline_map(insts: List[Arm64Inst], acc: Map[String, String]) -> Map[String, String] {
+  insts match {
+    [Arm64Inst.Label(lbl), Arm64Inst.Branch(label: target), ..rest] -> {
+      acc1 = if lbl != target { Map.insert(acc, lbl, target) } else { acc }
+      build_trampoline_map([Arm64Inst.Branch(label: target), ..rest], acc1)
+    }
+    [Arm64Inst.Label(lbl), Arm64Inst.Label(next_lbl), ..rest] -> {
+      acc1 = if lbl != next_lbl { Map.insert(acc, lbl, next_lbl) } else { acc }
+      build_trampoline_map([Arm64Inst.Label(next_lbl), ..rest], acc1)
+    }
+    [_, ..rest] -> build_trampoline_map(rest, acc)
+    []          -> acc
+  }
+}
+
+fn resolve_label(tramp: Map[String, String], lbl: String, fuel: Int) -> String {
+  if fuel <= 0 {
+    lbl
+  } else {
+    Map.get(tramp, lbl) match {
+      None       -> lbl
+      Some(next) -> if next == lbl { lbl } else { resolve_label(tramp, next, fuel - 1) }
+    }
+  }
+}
+
+fn thread_jumps(insts: List[Arm64Inst]) -> List[Arm64Inst] {
+  tramp = build_trampoline_map(insts, Map.empty())
+  List.map(insts, |inst| {
+    inst match {
+      Arm64Inst.Branch(label:)     -> Arm64Inst.Branch(label: resolve_label(tramp, label, 16))
+      Arm64Inst.BCond(cond:, label:) -> Arm64Inst.BCond(
+        cond:,
+        label: resolve_label(tramp, label, 16),
+      )
+      Arm64Inst.Cbz(reg:, label:)  -> Arm64Inst.Cbz(reg:, label: resolve_label(tramp, label, 16))
+      Arm64Inst.Cbnz(reg:, label:) -> Arm64Inst.Cbnz(reg:, label: resolve_label(tramp, label, 16))
+      _                            -> inst
+    }
+  })
+}
+
+fn peephole_pass(insts: List[Arm64Inst], acc: List[Arm64Inst]) -> List[Arm64Inst] {
+  insts match {
+    []             -> List.reverse(acc)
+    # Remove self moves
+    [Arm64Inst.MovReg(dst:, src:), ..rest] -> {
+      if dst == src {
+        peephole_pass(rest, acc)
+      } else {
+        peephole_pass(rest, [Arm64Inst.MovReg(dst:, src:), ..acc])
+      }
+    }
+    [Arm64Inst.FMovReg(dst:, src:), ..rest] -> {
+      if dst == src {
+        peephole_pass(rest, acc)
+      } else {
+        peephole_pass(rest, [Arm64Inst.FMovReg(dst:, src:), ..acc])
+      }
+    }
+    [Arm64Inst.VMovReg(dst: d1, src: s1), Arm64Inst.VMovReg(dst: d2, src: s2), ..rest] -> {
+      if d1 == s1 {
+        peephole_pass([Arm64Inst.VMovReg(dst: d2, src: s2), ..rest], acc)
+      } else if d2 == s1 && s2 == d1 {
+        # Eliminate immediate round-trip copy: `mov vA, vB; mov vB, vA` -> `mov vA, vB`
+        peephole_pass(rest, [Arm64Inst.VMovReg(dst: d1, src: s1), ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.VMovReg(dst: d2, src: s2), ..rest],
+          [Arm64Inst.VMovReg(dst: d1, src: s1), ..acc],
+        )
+      }
+    }
+    [Arm64Inst.VMovReg(dst:, src:), ..rest] -> {
+      if dst == src {
+        peephole_pass(rest, acc)
+      } else {
+        peephole_pass(rest, [Arm64Inst.VMovReg(dst:, src:), ..acc])
+      }
+    }
+    # Fuse LD3.2D/ST3.2D + `add base, base, #48` into post-index `#48` addressing
+    [Arm64Inst.VLd32d(reg0:, base:), Arm64Inst.AddImm(dst:, src:, imm12: 48), ..rest] -> {
+      if dst == base && src == base {
+        peephole_pass(rest, [Arm64Inst.VLd32dPost48(reg0:, base:), ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.AddImm(dst:, src:, imm12: 48), ..rest],
+          [Arm64Inst.VLd32d(reg0:, base:), ..acc],
+        )
+      }
+    }
+    [Arm64Inst.VSt32d(reg0:, base:), Arm64Inst.AddImm(dst:, src:, imm12: 48), ..rest] -> {
+      if dst == base && src == base {
+        peephole_pass(rest, [Arm64Inst.VSt32dPost48(reg0:, base:), ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.AddImm(dst:, src:, imm12: 48), ..rest],
+          [Arm64Inst.VSt32d(reg0:, base:), ..acc],
+        )
+      }
+    }
+    [Arm64Inst.VLd44s(reg0:, base:), Arm64Inst.AddImm(dst:, src:, imm12: 64), ..rest] -> {
+      if dst == base && src == base {
+        peephole_pass(rest, [Arm64Inst.VLd44sPost64(reg0:, base:), ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.AddImm(dst:, src:, imm12: 64), ..rest],
+          [Arm64Inst.VLd44s(reg0:, base:), ..acc],
+        )
+      }
+    }
+    [Arm64Inst.VSt44s(reg0:, base:), Arm64Inst.AddImm(dst:, src:, imm12: 64), ..rest] -> {
+      if dst == base && src == base {
+        peephole_pass(rest, [Arm64Inst.VSt44sPost64(reg0:, base:), ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.AddImm(dst:, src:, imm12: 64), ..rest],
+          [Arm64Inst.VSt44s(reg0:, base:), ..acc],
+        )
+      }
+    }
+    # Fallthrough branch elimination: `b L; L:` -> `L:`
+    [Arm64Inst.Branch(label: l1), Arm64Inst.Label(l2), ..rest] -> {
+      if l1 == l2 {
+        peephole_pass([Arm64Inst.Label(l2), ..rest], acc)
+      } else {
+        peephole_pass([Arm64Inst.Label(l2), ..rest], [Arm64Inst.Branch(label: l1), ..acc])
+      }
+    }
+    # Invert conditional branch over unconditional jump:
+    # `b.cond L1; b L2; L1:` -> `b.!cond L2; L1:`
+    [
+      Arm64Inst.BCond(cond:, label: l1),
+      Arm64Inst.Branch(label: l2),
+      Arm64Inst.Label(l3),
+      ..rest,
+    ] -> {
+      if l1 == l3 {
+        inv = Arm64Inst.BCond(cond: invert_cond(cond), label: l2)
+        peephole_pass([Arm64Inst.Label(l3), ..rest], [inv, ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.Branch(label: l2), Arm64Inst.Label(l3), ..rest],
+          [Arm64Inst.BCond(cond:, label: l1), ..acc],
+        )
+      }
+    }
+    # `cbz r, L1; b L2; L1:` -> `cbnz r, L2; L1:`
+    [Arm64Inst.Cbz(reg:, label: l1), Arm64Inst.Branch(label: l2), Arm64Inst.Label(l3), ..rest] -> {
+      if l1 == l3 {
+        inv = Arm64Inst.Cbnz(reg:, label: l2)
+        peephole_pass([Arm64Inst.Label(l3), ..rest], [inv, ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.Branch(label: l2), Arm64Inst.Label(l3), ..rest],
+          [Arm64Inst.Cbz(reg:, label: l1), ..acc],
+        )
+      }
+    }
+    [Arm64Inst.Cbnz(reg:, label: l1), Arm64Inst.Branch(label: l2), Arm64Inst.Label(l3), ..rest] -> {
+      if l1 == l3 {
+        inv = Arm64Inst.Cbz(reg:, label: l2)
+        peephole_pass([Arm64Inst.Label(l3), ..rest], [inv, ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.Branch(label: l2), Arm64Inst.Label(l3), ..rest],
+          [Arm64Inst.Cbnz(reg:, label: l1), ..acc],
+        )
+      }
+    }
+    [head, ..rest] -> peephole_pass(rest, [head, ..acc])
+  }
+}
+
+fn drop_unused_labels_and_dead_trampolines(insts: List[Arm64Inst]) -> List[Arm64Inst] {
+  used = List.fold(insts, Set.empty(), |s, inst| {
+    inst match {
+      Arm64Inst.Branch(label:)         -> Set.insert(s, label)
+      Arm64Inst.BCond(cond: _, label:) -> Set.insert(s, label)
+      Arm64Inst.Cbz(reg: _, label:)    -> Set.insert(s, label)
+      Arm64Inst.Cbnz(reg: _, label:)   -> Set.insert(s, label)
+      _                                -> s
+    }
+  })
+  # Remove unreferenced labels, and unreachable instructions immediately after an unconditional Branch or Ret.
+  (_, rev) = List.fold(insts, (False, []), |st, inst| {
+    (dead, acc) = st
+    inst match {
+      Arm64Inst.Label(name) -> {
+        if Set.contains(used, name) {
+          (False, [inst, ..acc])
+        } else {
+          (dead, acc)
+        }
+      }
+      _ -> {
+        if dead {
+          (True, acc)
+        } else {
+          next_dead = inst match {
+            Arm64Inst.Branch(_) -> True
+            Arm64Inst.Ret       -> True
+            _                   -> False
+          }
+          (next_dead, [inst, ..acc])
+        }
+      }
+    }
+  })
+  List.reverse(rev)
+}
+
+fn optimize_iter(insts: List[Arm64Inst], fuel: Int) -> List[Arm64Inst] {
+  if fuel <= 0 {
+    insts
+  } else {
+    next = insts
+      |> thread_jumps
+      |> (|xs| peephole_pass(xs, [])
+        |> drop_unused_labels_and_dead_trampolines)
+    if next == insts {
+      next
+    } else {
+      optimize_iter(next, fuel - 1)
+    }
+  }
+}
+
+pub fn optimize_func(func: Arm64Func) -> Arm64Func {
+  Arm64Func(insts: optimize_iter(func.insts, 12), ..func)
+}

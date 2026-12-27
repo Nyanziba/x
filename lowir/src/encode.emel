@@ -1,0 +1,930 @@
+# Direct 32-bit AArch64 machine code encoder (GPR + Scalar FP/FMA + Memory + Syscall)
+# with 2-pass label resolution, relocation recording, and internal call linking.
+
+import Arm64.{Arm64Func, Arm64Inst, Cond, SP_REG}
+import Std.Bytes.{Bytes}
+import Std.Map.{Map}
+
+pub error EncodeError(func_name: String, message: String) derive Eq, Show
+
+pub type Reloc(offset: Int, symbol: String) derive Eq, Show
+
+pub type EncodedFunc(
+  name: String,
+  symbol: String,
+  offset: Int,
+  words: List[Int64],
+  relocs: List[Reloc],
+) derive Eq, Show
+
+pub type EncodedModule(funcs: List[EncodedFunc], code_bytes: Bytes, relocs: List[Reloc])
+  derive Eq, Show
+
+fn i64(n: Int) -> Int64 {
+  Int64.from_int(n)
+}
+
+fn or2(a: Int64, b: Int64) -> Int64 {
+  Int64.bit_or(a, b)
+}
+
+fn shl(v: Int64, by: Int) -> Int64 {
+  Int64.shift_left(v, by:)
+}
+
+fn mask_bits(v: Int64, mask: Int64) -> Int64 {
+  Int64.bit_and(v, mask)
+}
+
+fn reg_field(r: Int, shift: Int) -> Int64 {
+  shl(mask_bits(i64(r), 0x1F), shift)
+}
+
+fn cond_code(cond: Cond) -> Int {
+  # ARM64 condition codes: EQ=0, NE=1, MI=4, PL=5, HI=8, LS=9, GE=10, LT=11, GT=12, LE=13
+  cond match {
+    Cond.Eq -> 0
+    Cond.Ne -> 1
+    Cond.Mi -> 4
+    Cond.Pl -> 5
+    Cond.Hi -> 8
+    Cond.Ls -> 9
+    Cond.Ge -> 10
+    Cond.Lt -> 11
+    Cond.Gt -> 12
+    Cond.Le -> 13
+  }
+}
+
+fn cond_inverted_code(cond: Cond) -> Int {
+  # CSET Xd, cond encodes as CSINC Xd, XZR, XZR, invert(cond)
+  cond match {
+    Cond.Eq -> 1
+    Cond.Ne -> 0
+    Cond.Mi -> 5
+    Cond.Pl -> 4
+    Cond.Hi -> 9
+    Cond.Ls -> 8
+    Cond.Ge -> 11
+    Cond.Lt -> 10
+    Cond.Gt -> 13
+    Cond.Le -> 12
+  }
+}
+
+pub fn word_to_le_bytes(word: Int64) -> List[Int] {
+  b0 = Int64.to_int(mask_bits(word, 0xFF))
+  b1 = Int64.to_int(mask_bits(Int64.shift_right_unsigned(word, by: 8), 0xFF))
+  b2 = Int64.to_int(mask_bits(Int64.shift_right_unsigned(word, by: 16), 0xFF))
+  b3 = Int64.to_int(mask_bits(Int64.shift_right_unsigned(word, by: 24), 0xFF))
+  [b0, b1, b2, b3]
+}
+
+fn hex_nibble(n: Int) -> String {
+  n match {
+    0  -> "0"
+    1  -> "1"
+    2  -> "2"
+    3  -> "3"
+    4  -> "4"
+    5  -> "5"
+    6  -> "6"
+    7  -> "7"
+    8  -> "8"
+    9  -> "9"
+    10 -> "a"
+    11 -> "b"
+    12 -> "c"
+    13 -> "d"
+    14 -> "e"
+    _  -> "f"
+  }
+}
+
+pub fn format_word_hex(word: Int64) -> String {
+  shifts = [28, 24, 20, 16, 12, 8, 4, 0]
+  digits = List.map(shifts, |s| {
+    nib = Int64.to_int(mask_bits(Int64.shift_right_unsigned(word, by: s), 0xF))
+    hex_nibble(nib)
+  })
+  List.join(digits, "")
+}
+
+pub fn encode_single_inst(
+  func_name: String,
+  inst: Arm64Inst,
+  word_idx: Int,
+  labels: Map[String, Int],
+) -> Option[(Int64, Option[String])] fails EncodeError {
+  inst match {
+    Arm64Inst.Label(_)    -> None
+    Arm64Inst.Comment(_)  -> None
+    Arm64Inst.MovReg(dst:, src:) -> {
+      if dst == SP_REG || src == SP_REG {
+        w = or2(0x9100_0000, or2(reg_field(src, 5), reg_field(dst, 0)))
+        Some((w, None))
+      } else {
+        w = or2(0xAA00_03E0, or2(reg_field(src, 16), reg_field(dst, 0)))
+        Some((w, None))
+      }
+    }
+    Arm64Inst.Movz(dst:, imm16:, shift:) -> {
+      hw = shift / 16
+      w = or2(
+        0xD280_0000,
+        or2(
+          shl(mask_bits(i64(hw), 0x3), 21),
+          or2(shl(mask_bits(i64(imm16), 0xFFFF), 5), reg_field(dst, 0)),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.Movn(dst:, imm16:, shift:) -> {
+      hw = shift / 16
+      w = or2(
+        0x9280_0000,
+        or2(
+          shl(mask_bits(i64(hw), 0x3), 21),
+          or2(shl(mask_bits(i64(imm16), 0xFFFF), 5), reg_field(dst, 0)),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.Movk(dst:, imm16:, shift:) -> {
+      hw = shift / 16
+      w = or2(
+        0xF280_0000,
+        or2(
+          shl(mask_bits(i64(hw), 0x3), 21),
+          or2(shl(mask_bits(i64(imm16), 0xFFFF), 5), reg_field(dst, 0)),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.AddReg(dst:, lhs:, rhs:) -> {
+      base = if dst == SP_REG || lhs == SP_REG { 0x8B20_6000 } else { 0x8B00_0000 }
+      w = or2(base, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.AddImm(dst:, src:, imm12:) -> {
+      w = or2(
+        0x9100_0000,
+        or2(shl(mask_bits(i64(imm12), 0xFFF), 10), or2(reg_field(src, 5), reg_field(dst, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.SubReg(dst:, lhs:, rhs:) -> {
+      base = if dst == SP_REG || lhs == SP_REG { 0xCB20_6000 } else { 0xCB00_0000 }
+      w = or2(base, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.SubImm(dst:, src:, imm12:) -> {
+      w = or2(
+        0xD100_0000,
+        or2(shl(mask_bits(i64(imm12), 0xFFF), 10), or2(reg_field(src, 5), reg_field(dst, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.MulReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x9B00_7C00, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.MaddReg(dst:, mul_lhs:, mul_rhs:, acc:) -> {
+      w = or2(
+        0x9B00_0000,
+        or2(
+          reg_field(mul_rhs, 16),
+          or2(reg_field(acc, 10), or2(reg_field(mul_lhs, 5), reg_field(dst, 0))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.SdivReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x9AC0_0C00, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.MsubReg(dst:, mul_lhs:, mul_rhs:, sub_from:) -> {
+      w = or2(
+        0x9B00_8000,
+        or2(
+          reg_field(mul_rhs, 16),
+          or2(reg_field(sub_from, 10), or2(reg_field(mul_lhs, 5), reg_field(dst, 0))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.LslImm(dst:, src:, shift:) -> {
+      if shift < 1 || shift > 63 {
+        fail EncodeError(func_name:, message: "lsl shift must be in 1..63")
+      }
+      immr = (64 - shift) % 64
+      imms = 63 - shift
+      w = or2(
+        0xD340_0000,
+        or2(
+          shl(mask_bits(i64(immr), 0x3F), 16),
+          or2(shl(mask_bits(i64(imms), 0x3F), 10), or2(reg_field(src, 5), reg_field(dst, 0))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.SxtwReg(dst:, src:) -> {
+      w = or2(0x9340_7C00, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.AndReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x8A00_0000, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.OrrReg(dst:, lhs:, rhs:) -> {
+      w = or2(0xAA00_0000, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.EorReg(dst:, lhs:, rhs:) -> {
+      w = or2(0xCA00_0000, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.CmpReg(lhs:, rhs:) -> {
+      w = or2(0xEB00_001F, or2(reg_field(rhs, 16), reg_field(lhs, 5)))
+      Some((w, None))
+    }
+    Arm64Inst.CmpImmZero(src:) -> {
+      w = or2(0xF100_001F, reg_field(src, 5))
+      Some((w, None))
+    }
+    Arm64Inst.Cset(dst:, cond:) -> {
+      inv = cond_inverted_code(cond)
+      w = or2(0x9A9F_07E0, or2(shl(mask_bits(i64(inv), 0xF), 12), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.Csel(dst:, lhs:, rhs:, cond:) -> {
+      cc = cond_code(cond)
+      w = or2(
+        0x9A80_0000,
+        or2(
+          reg_field(rhs, 16),
+          or2(shl(mask_bits(i64(cc), 0xF), 12), or2(reg_field(lhs, 5), reg_field(dst, 0))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.Csinc(dst:, lhs:, rhs:, cond:) -> {
+      cc = cond_code(cond)
+      w = or2(
+        0x9A80_0400,
+        or2(
+          reg_field(rhs, 16),
+          or2(shl(mask_bits(i64(cc), 0xF), 12), or2(reg_field(lhs, 5), reg_field(dst, 0))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.LdrOffset(dst:, base:, offset:) -> {
+      if offset < 0 || (offset % 8) != 0 {
+        fail EncodeError(func_name:, message: "ldr offset must be non-negative multiple of 8")
+      }
+      scaled = offset / 8
+      w = or2(
+        0xF940_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(dst, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.StrOffset(src:, base:, offset:) -> {
+      if offset < 0 || (offset % 8) != 0 {
+        fail EncodeError(func_name:, message: "str offset must be non-negative multiple of 8")
+      }
+      scaled = offset / 8
+      w = or2(
+        0xF900_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(src, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.WLdrOffset(dst:, base:, offset:) -> {
+      if offset < 0 || (offset % 4) != 0 {
+        fail EncodeError(func_name:, message: "ldr w offset must be non-negative multiple of 4")
+      }
+      scaled = offset / 4
+      w = or2(
+        0xB940_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(dst, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.WStrOffset(src:, base:, offset:) -> {
+      if offset < 0 || (offset % 4) != 0 {
+        fail EncodeError(func_name:, message: "str w offset must be non-negative multiple of 4")
+      }
+      scaled = offset / 4
+      w = or2(
+        0xB900_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(src, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.PrfmPldl1(base:) -> {
+      w = or2(0xF980_0000, reg_field(base, 5))
+      Some((w, None))
+    }
+    Arm64Inst.PrfmPstl1(base:) -> {
+      w = or2(0xF980_0010, reg_field(base, 5))
+      Some((w, None))
+    }
+    Arm64Inst.LdrIdx(dst:, base:, idx:) -> {
+      w = or2(0xF860_7800, or2(reg_field(idx, 16), or2(reg_field(base, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.StrIdx(src:, base:, idx:) -> {
+      w = or2(0xF820_7800, or2(reg_field(idx, 16), or2(reg_field(base, 5), reg_field(src, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.StpOffset(reg1:, reg2:, base:, offset:) -> {
+      if (offset % 8) != 0 {
+        fail EncodeError(func_name:, message: "stp offset must be multiple of 8")
+      }
+      scaled = offset / 8
+      w = or2(
+        0xA900_0000,
+        or2(
+          shl(mask_bits(i64(scaled), 0x7F), 15),
+          or2(reg_field(reg2, 10), or2(reg_field(base, 5), reg_field(reg1, 0))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.LdpOffset(reg1:, reg2:, base:, offset:) -> {
+      if (offset % 8) != 0 {
+        fail EncodeError(func_name:, message: "ldp offset must be multiple of 8")
+      }
+      scaled = offset / 8
+      w = or2(
+        0xA940_0000,
+        or2(
+          shl(mask_bits(i64(scaled), 0x7F), 15),
+          or2(reg_field(reg2, 10), or2(reg_field(base, 5), reg_field(reg1, 0))),
+        ),
+      )
+      Some((w, None))
+    }
+    # 64-bit scalar floating-point instructions (D-registers)
+    Arm64Inst.FMovReg(dst:, src:) -> {
+      w = or2(0x1E60_4000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.FMovFromGpr(dst:, src:) -> {
+      w = or2(0x9E67_0000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.FMovToGpr(dst:, src:) -> {
+      w = or2(0x9E66_0000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.FAddReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E60_2800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.FSubReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E60_3800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.FMulReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E60_0800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.FDivReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E60_1800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.FMAddReg(dst:, mul_lhs:, mul_rhs:, acc:) -> {
+      # FMADD Dd, Dn, Dm, Da  (Dd = Da + Dn * Dm)
+      w = or2(
+        0x1F40_0000,
+        or2(
+          reg_field(mul_rhs, 16),
+          or2(reg_field(acc, 10), or2(reg_field(mul_lhs, 5), reg_field(dst, 0))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.FSqrtReg(dst:, src:) -> {
+      w = or2(0x1E61_C000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.FrintmReg(dst:, src:) -> {
+      w = or2(0x1E65_4000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.FMinReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E60_7800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.FCmpReg(lhs:, rhs:) -> {
+      w = or2(0x1E60_2000, or2(reg_field(rhs, 16), reg_field(lhs, 5)))
+      Some((w, None))
+    }
+    Arm64Inst.FCcmpReg(lhs:, rhs:, nzcv:, cond:) -> {
+      cc = cond_code(cond)
+      w = or2(
+        0x1E60_0400,
+        or2(
+          reg_field(rhs, 16),
+          or2(shl(mask_bits(i64(cc), 0xF), 12), or2(reg_field(lhs, 5), mask_bits(i64(nzcv), 0xF))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.ScvtfReg(dst:, src:) -> {
+      w = or2(0x9E62_0000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.FcvtzsReg(dst:, src:) -> {
+      w = or2(0x9E78_0000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.FLdrOffset(dst:, base:, offset:) -> {
+      if offset < 0 || (offset % 8) != 0 {
+        fail EncodeError(func_name:, message: "fldr offset must be non-negative multiple of 8")
+      }
+      scaled = offset / 8
+      w = or2(
+        0xFD40_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(dst, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.FStrOffset(src:, base:, offset:) -> {
+      if offset < 0 || (offset % 8) != 0 {
+        fail EncodeError(func_name:, message: "fstr offset must be non-negative multiple of 8")
+      }
+      scaled = offset / 8
+      w = or2(
+        0xFD00_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(src, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.FLdrIdx(dst:, base:, idx:) -> {
+      w = or2(0xFC60_7800, or2(reg_field(idx, 16), or2(reg_field(base, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.FStrIdx(src:, base:, idx:) -> {
+      w = or2(0xFC20_7800, or2(reg_field(idx, 16), or2(reg_field(base, 5), reg_field(src, 0))))
+      Some((w, None))
+    }
+    # 32-bit scalar floating-point instructions (S-registers)
+    Arm64Inst.SMovFromW(dst:, src:) -> {
+      w = or2(0x1E27_0000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.SMovToW(dst:, src:) -> {
+      w = or2(0x1E26_0000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.FCvtDFromS(dst:, src:) -> {
+      w = or2(0x1E22_C000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.FCvtSFromD(dst:, src:) -> {
+      w = or2(0x1E62_4000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.SAddReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E20_2800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.SSubReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E20_3800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.SMulReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E20_0800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.SDivReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E20_1800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.SMAddReg(dst:, mul_lhs:, mul_rhs:, acc:) -> {
+      w = or2(
+        0x1F00_0000,
+        or2(
+          reg_field(mul_rhs, 16),
+          or2(reg_field(acc, 10), or2(reg_field(mul_lhs, 5), reg_field(dst, 0))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.SFrintmReg(dst:, src:) -> {
+      w = or2(0x1E25_4000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.SMinReg(dst:, lhs:, rhs:) -> {
+      w = or2(0x1E20_7800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.SCmpReg(lhs:, rhs:) -> {
+      w = or2(0x1E20_2000, or2(reg_field(rhs, 16), reg_field(lhs, 5)))
+      Some((w, None))
+    }
+    Arm64Inst.SCcmpReg(lhs:, rhs:, nzcv:, cond:) -> {
+      cc = cond_code(cond)
+      w = or2(
+        0x1E20_0400,
+        or2(
+          reg_field(rhs, 16),
+          or2(shl(mask_bits(i64(cc), 0xF), 12), or2(reg_field(lhs, 5), mask_bits(i64(nzcv), 0xF))),
+        ),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.SScvtfReg(dst:, src:) -> {
+      w = or2(0x9E22_0000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.SFcvtzsReg(dst:, src:) -> {
+      w = or2(0x9E38_0000, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.SLdrOffset(dst:, base:, offset:) -> {
+      if offset < 0 || (offset % 4) != 0 {
+        fail EncodeError(func_name:, message: "sldr offset must be non-negative multiple of 4")
+      }
+      scaled = offset / 4
+      w = or2(
+        0xBD40_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(dst, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.SStrOffset(src:, base:, offset:) -> {
+      if offset < 0 || (offset % 4) != 0 {
+        fail EncodeError(func_name:, message: "sstr offset must be non-negative multiple of 4")
+      }
+      scaled = offset / 4
+      w = or2(
+        0xBD00_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(src, 0))),
+      )
+      Some((w, None))
+    }
+    # NEON 128-bit SIMD instructions (V.2D / Q-registers)
+    Arm64Inst.VLdrOffset(dst:, base:, offset:) -> {
+      if offset < 0 || (offset % 16) != 0 {
+        fail EncodeError(func_name:, message: "vldr offset must be non-negative multiple of 16")
+      }
+      scaled = offset / 16
+      w = or2(
+        0x3DC0_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(dst, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.VStrOffset(src:, base:, offset:) -> {
+      if offset < 0 || (offset % 16) != 0 {
+        fail EncodeError(func_name:, message: "vstr offset must be non-negative multiple of 16")
+      }
+      scaled = offset / 16
+      w = or2(
+        0x3D80_0000,
+        or2(shl(mask_bits(i64(scaled), 0xFFF), 10), or2(reg_field(base, 5), reg_field(src, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.VMovReg(dst:, src:) -> {
+      w = or2(0x4EA0_1C00, or2(reg_field(src, 16), or2(reg_field(src, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VDup2d(dst:, src:) -> {
+      w = or2(0x4E08_0400, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VZip12d(dst:, lhs:, rhs:) -> {
+      w = or2(0x4EC0_3800, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VExtHi(dst:, src:) -> {
+      w = or2(0x6E00_4000, or2(reg_field(src, 16), or2(reg_field(src, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFAdd2d(dst:, lhs:, rhs:) -> {
+      w = or2(0x4E60_D400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFSub2d(dst:, lhs:, rhs:) -> {
+      w = or2(0x4EE0_D400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFMul2d(dst:, lhs:, rhs:) -> {
+      w = or2(0x6E60_DC00, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFDiv2d(dst:, lhs:, rhs:) -> {
+      w = or2(0x6E60_FC00, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFrintm2d(dst:, src:) -> {
+      w = or2(0x4E61_9800, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VFMin2d(dst:, lhs:, rhs:) -> {
+      w = or2(0x4EE0_C400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFMla2d(dst:, lhs:, rhs:) -> {
+      w = or2(0x4E60_CC00, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFAddp2d(dst:, src:) -> {
+      w = or2(0x7E70_D800, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VFCmge2d(dst:, lhs:, rhs:) -> {
+      w = or2(0x6E60_E400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VSubI642d(dst:, lhs:, rhs:) -> {
+      w = or2(0x6EE0_8400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VAddI642d(dst:, lhs:, rhs:) -> {
+      w = or2(0x4EE0_8400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VAddpI642d(dst:, src:) -> {
+      w = or2(0x5EF1_B800, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VLd32d(reg0:, base:) -> {
+      w = or2(0x4C40_4C00, or2(reg_field(base, 5), reg_field(reg0, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VSt32d(reg0:, base:) -> {
+      w = or2(0x4C00_4C00, or2(reg_field(base, 5), reg_field(reg0, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VLd32dPost48(reg0:, base:) -> {
+      w = or2(0x4CDF_4C00, or2(reg_field(base, 5), reg_field(reg0, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VSt32dPost48(reg0:, base:) -> {
+      w = or2(0x4C9F_4C00, or2(reg_field(base, 5), reg_field(reg0, 0)))
+      Some((w, None))
+    }
+    # NEON 128-bit SIMD 4S (4 x f32 / 4 x i32)
+    Arm64Inst.VDup4s(dst:, src:) -> {
+      w = or2(0x4E04_0400, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VFAdd4s(dst:, lhs:, rhs:) -> {
+      w = or2(0x4E20_D400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFSub4s(dst:, lhs:, rhs:) -> {
+      w = or2(0x4EA0_D400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFMul4s(dst:, lhs:, rhs:) -> {
+      w = or2(0x6E20_DC00, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFDiv4s(dst:, lhs:, rhs:) -> {
+      w = or2(0x6E20_FC00, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFrintm4s(dst:, src:) -> {
+      w = or2(0x4E21_9800, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VFMin4s(dst:, lhs:, rhs:) -> {
+      w = or2(0x4EA0_C400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFMinv4s(dst:, src:) -> {
+      w = or2(0x6EB0_C800, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VFMla4s(dst:, lhs:, rhs:) -> {
+      w = or2(0x4E20_CC00, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFAddp4s(dst:, lhs:, rhs:) -> {
+      w = or2(0x6E20_D400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VFCmge4s(dst:, lhs:, rhs:) -> {
+      w = or2(0x6E20_E400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VAnd16b(dst:, lhs:, rhs:) -> {
+      w = or2(0x4E20_1C00, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VSubI324s(dst:, lhs:, rhs:) -> {
+      w = or2(0x6EA0_8400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VAddI324s(dst:, lhs:, rhs:) -> {
+      w = or2(0x4EA0_8400, or2(reg_field(rhs, 16), or2(reg_field(lhs, 5), reg_field(dst, 0))))
+      Some((w, None))
+    }
+    Arm64Inst.VAddv4s(dst:, src:) -> {
+      w = or2(0x4EB1_B800, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VFCvtzs4s(dst:, src:) -> {
+      w = or2(0x4EA1_B800, or2(reg_field(src, 5), reg_field(dst, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VUmovS(dst:, src:, lane:) -> {
+      if lane < 0 || lane > 3 {
+        fail EncodeError(func_name:, message: "umov.s lane must be in 0..3")
+      }
+      imm5 = 4 + lane * 8
+      w = or2(
+        0x0E00_3C00,
+        or2(shl(mask_bits(i64(imm5), 0x1F), 16), or2(reg_field(src, 5), reg_field(dst, 0))),
+      )
+      Some((w, None))
+    }
+    Arm64Inst.VLd44s(reg0:, base:) -> {
+      w = or2(0x4C40_0800, or2(reg_field(base, 5), reg_field(reg0, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VSt44s(reg0:, base:) -> {
+      w = or2(0x4C00_0800, or2(reg_field(base, 5), reg_field(reg0, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VLd44sPost64(reg0:, base:) -> {
+      w = or2(0x4CDF_0800, or2(reg_field(base, 5), reg_field(reg0, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.VSt44sPost64(reg0:, base:) -> {
+      w = or2(0x4C9F_0800, or2(reg_field(base, 5), reg_field(reg0, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.Branch(label:) -> {
+      target = Map.get(labels, label) match {
+        Some(t) -> t
+        None    -> fail EncodeError(func_name:, message: "unknown branch target label `#{label}`")
+      }
+      delta = target - word_idx
+      w = or2(0x1400_0000, mask_bits(i64(delta), 0x03FF_FFFF))
+      Some((w, None))
+    }
+    Arm64Inst.BCond(cond:, label:) -> {
+      target = Map.get(labels, label) match {
+        Some(t) -> t
+        None    -> fail EncodeError(func_name:, message: "unknown b.cond target label `#{label}`")
+      }
+      delta = target - word_idx
+      cc = cond_code(cond)
+      w = or2(0x5400_0000, or2(shl(mask_bits(i64(delta), 0x0007_FFFF), 5), mask_bits(i64(cc), 0xF)))
+      Some((w, None))
+    }
+    Arm64Inst.Cbz(reg:, label:) -> {
+      target = Map.get(labels, label) match {
+        Some(t) -> t
+        None    -> fail EncodeError(func_name:, message: "unknown cbz target label `#{label}`")
+      }
+      delta = target - word_idx
+      w = or2(0xB400_0000, or2(shl(mask_bits(i64(delta), 0x0007_FFFF), 5), reg_field(reg, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.Cbnz(reg:, label:) -> {
+      target = Map.get(labels, label) match {
+        Some(t) -> t
+        None    -> fail EncodeError(func_name:, message: "unknown cbnz target label `#{label}`")
+      }
+      delta = target - word_idx
+      w = or2(0xB500_0000, or2(shl(mask_bits(i64(delta), 0x0007_FFFF), 5), reg_field(reg, 0)))
+      Some((w, None))
+    }
+    Arm64Inst.Bl(symbol:) -> Some((0x9400_0000, Some(symbol)))
+    Arm64Inst.Svc(imm16:) -> {
+      w = or2(0xD400_0001, shl(mask_bits(i64(imm16), 0xFFFF), 5))
+      Some((w, None))
+    }
+    Arm64Inst.Ret         -> Some((0xD65F_03C0, None))
+  }
+}
+
+fn collect_labels(insts: List[Arm64Inst]) -> Map[String, Int] {
+  (labels, _) = List.fold(insts, (Map.empty(), 0), |state, inst| {
+    (m, idx) = state
+    inst match {
+      Arm64Inst.Label(name) -> (Map.insert(m, name, idx), idx)
+      Arm64Inst.Comment(_)  -> (m, idx)
+      _                     -> (m, idx + 1)
+    }
+  })
+  labels
+}
+
+pub fn encode_func(func: Arm64Func, base_byte_offset: Int) -> EncodedFunc fails EncodeError {
+  labels = collect_labels(func.insts)
+  (_, rev_words, rev_relocs) = List.fold(func.insts, (0, [], []), |state, inst| {
+    (idx, ws, rs) = state
+    encode_single_inst(func.name, inst, idx, labels) match {
+      None -> (idx, ws, rs)
+      Some((word, reloc_sym)) -> {
+        rs1 = reloc_sym match {
+          None      -> rs
+          Some(sym) -> [Reloc(offset: base_byte_offset + idx * 4, symbol: sym), ..rs]
+        }
+        (idx + 1, [word, ..ws], rs1)
+      }
+    }
+  })
+  EncodedFunc(
+    name: func.name,
+    symbol: "_#{func.name}",
+    offset: base_byte_offset,
+    words: List.reverse(rev_words),
+    relocs: List.reverse(rev_relocs),
+  )
+}
+
+pub fn encode_module(funcs: List[Arm64Func]) -> EncodedModule fails EncodeError {
+  (_, rev_funcs, rev_relocs) = List.fold(funcs, (0, [], []), |state, func| {
+    (byte_off, acc_f, acc_r) = state
+    ef = encode_func(func, byte_off)
+    next_off = byte_off + List.length(ef.words) * 4
+    (next_off, [ef, ..acc_f], List.append(List.reverse(ef.relocs), acc_r))
+  })
+  encoded_funcs = List.reverse(rev_funcs)
+  all_words = List.flat_map(encoded_funcs, |f| f.words)
+  raw_bytes_list = List.flat_map(all_words, word_to_le_bytes)
+  code_bytes = Bytes.from_list(raw_bytes_list) match {
+    Some(bs) -> bs
+    None     -> fail EncodeError(func_name: "<module>", message: "byte value out of 0..255 range")
+  }
+  EncodedModule(funcs: encoded_funcs, code_bytes:, relocs: List.reverse(rev_relocs))
+}
+
+# Built-in static linker: patches all BL relocations targeting functions defined within
+# the same module directly into PC-relative 26-bit offsets (used for standalone MH_EXECUTE).
+pub fn link_internal_calls(encoded: EncodedModule) -> EncodedModule fails EncodeError {
+  sym_offsets = List.fold(encoded.funcs, Map.empty(), |m, ef| Map.insert(m, ef.symbol, ef.offset))
+  reloc_by_off = List.fold(encoded.relocs, Map.empty(), |m, r| Map.insert(m, r.offset, r.symbol))
+  patched_funcs = List.map(encoded.funcs, |ef| {
+    (_, rev_words) = List.fold(ef.words, (ef.offset, []), |st, w| {
+      (byte_off, acc) = st
+      w1 = Map.get(reloc_by_off, byte_off) match {
+        None -> w
+        Some(sym) -> {
+          target_off = Map.get(sym_offsets, sym) match {
+            Some(to) -> to
+            None -> fail EncodeError(
+              func_name: ef.name,
+              message: "unresolved external symbol `#{sym}` in standalone executable",
+            )
+          }
+          delta_words = (target_off - byte_off) / 4
+          or2(0x9400_0000, mask_bits(i64(delta_words), 0x03FF_FFFF))
+        }
+      }
+      (byte_off + 4, [w1, ..acc])
+    })
+    EncodedFunc(words: List.reverse(rev_words), relocs: [], ..ef)
+  })
+  all_words = List.flat_map(patched_funcs, |f| f.words)
+  raw_bytes = List.flat_map(all_words, word_to_le_bytes)
+  code_bytes = Bytes.from_list(raw_bytes) match {
+    Some(bs) -> bs
+    None     -> fail EncodeError(func_name: "<link>", message: "byte value out of 0..255 range")
+  }
+  EncodedModule(funcs: patched_funcs, code_bytes:, relocs: [])
+}
+
+pub fn format_annotated_hex(funcs: List[Arm64Func]) -> String fails EncodeError {
+  (_, chunks) = List.fold(funcs, (0, []), |state, func| {
+    (base_off, acc) = state
+    labels = collect_labels(func.insts)
+    header = "_#{func.name}:"
+    (end_idx, rev_lines) = List.fold(func.insts, (0, [header]), |st, inst| {
+      (idx, lines) = st
+      inst match {
+        Arm64Inst.Label(name)   -> (idx, ["#{name}:", ..lines])
+        Arm64Inst.Comment(text) -> (idx, ["  // #{text}", ..lines])
+        _ -> {
+          encode_single_inst(func.name, inst, idx, labels) match {
+            None -> (idx, lines)
+            Some((word, reloc_sym)) -> {
+              addr = format_word_hex(i64(base_off + idx * 4))
+              w_hex = format_word_hex(word)
+              rel_note = reloc_sym match {
+                None      -> ""
+                Some(sym) -> "  ; RELOC BRANCH26 #{sym}"
+              }
+              line = "  #{addr}: #{w_hex}   #{Arm64.format_inst(inst)}#{rel_note}"
+              (idx + 1, [line, ..lines])
+            }
+          }
+        }
+      }
+    })
+    (base_off + end_idx * 4, [List.join(List.reverse(rev_lines), "\n"), ..acc])
+  })
+  List.join(List.reverse(chunks), "\n\n")
+}

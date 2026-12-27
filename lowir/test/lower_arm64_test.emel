@@ -1,0 +1,89 @@
+import Arm64
+import Lower.{Move}
+import Opt
+import Regalloc.{AllocConfig, Location}
+import Samples
+import Std.Map.{Map}
+
+# Simulate sequential execution of resolved moves to prove exact parallel-move semantics.
+fn simulate_moves(initial: Map[Location, Int], moves: List[Move]) -> Map[Location, Int] {
+  List.fold(moves, initial, |state, m| {
+    val = Map.get(state, m.src) |> Option.or(-9999)
+    Map.insert(state, m.dst, val)
+  })
+}
+
+@test
+fn parallel_move_resolves_two_cycle_swap() {
+  r9 = Location.Reg(9)
+  r10 = Location.Reg(10)
+  steps = Lower.resolve_parallel_moves_steps([Move(dst: r9, src: r10), Move(dst: r10, src: r9)])
+  init = Map.from_list([(r9, 111), (r10, 222)])
+  after = simulate_moves(init, steps)
+  assert Map.get(after, r9) == Some(222)
+  assert Map.get(after, r10) == Some(111)
+}
+
+@test
+fn parallel_move_resolves_three_cycle_and_chain() {
+  r9 = Location.Reg(9)
+  r10 = Location.Reg(10)
+  r11 = Location.Reg(11)
+  r12 = Location.Reg(12)
+  steps = Lower.resolve_parallel_moves_steps(
+    [
+      Move(dst: r9, src: r10),
+      Move(dst: r10, src: r11),
+      Move(dst: r11, src: r9),
+      Move(dst: r12, src: r9),
+    ],
+  )
+  init = Map.from_list([(r9, 10), (r10, 20), (r11, 30), (r12, 40)])
+  after = simulate_moves(init, steps)
+  assert Map.get(after, r9) == Some(20)
+  assert Map.get(after, r10) == Some(30)
+  assert Map.get(after, r11) == Some(10)
+  assert Map.get(after, r12) == Some(10)
+}
+
+@test
+fn parallel_move_resolves_stack_to_stack_swap() {
+  s0 = Location.Stack(0)
+  s1 = Location.Stack(1)
+  steps = Lower.resolve_parallel_moves_steps([Move(dst: s0, src: s1), Move(dst: s1, src: s0)])
+  init = Map.from_list([(s0, 7), (s1, 99)])
+  after = simulate_moves(init, steps)
+  assert Map.get(after, s0) == Some(99)
+  assert Map.get(after, s1) == Some(7)
+}
+
+@test
+fn load_imm64_handles_small_negative_and_64bit_constants() {
+  assert Lower.emit_load_imm64(9, Int64.from_int(0))
+    == [Arm64.Arm64Inst.Movz(dst: 9, imm16: 0, shift: 0)]
+  assert Lower.emit_load_imm64(9, Int64.from_int(-1))
+    == [Arm64.Arm64Inst.Movn(dst: 9, imm16: 0, shift: 0)]
+  big = Int64.from_int(1000000) * Int64.from_int(1000000)
+  insts = Lower.emit_load_imm64(9, big)
+  assert List.length(insts) >= 2
+}
+
+@test
+fn emitted_arm64_never_touches_darwin_reserved_x18() {
+  Samples.get_sample("all") match {
+    None -> assert False
+    Some(m) -> {
+      opt_mod = Opt.optimize_module(m)
+      asm_full = Arm64.emit_module_asm(Lower.compile_module(opt_mod))
+      assert String.contains(asm_full, "x18") == False
+      tiny = AllocConfig(
+        caller_regs: [9, 10],
+        callee_regs: [19, 20],
+        caller_fregs: [16, 17],
+        callee_fregs: [8, 9],
+      )
+      asm_tiny = Arm64.emit_module_asm(Lower.compile_module_with_config(opt_mod, tiny))
+      assert String.contains(asm_tiny, "x18") == False
+    }
+  }
+}

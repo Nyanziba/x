@@ -1,0 +1,219 @@
+# Pure Emela FIPS 180-4 SHA-256 implementation for Mach-O ad-hoc CodeDirectory signing.
+
+import Std.Array.{Array}
+import Std.Bytes.{Bytes}
+
+const K_LIST: List[Int64] = [
+  0x428a2f98,
+  0x71374491,
+  0xb5c0fbcf,
+  0xe9b5dba5,
+  0x3956c25b,
+  0x59f111f1,
+  0x923f82a4,
+  0xab1c5ed5,
+  0xd807aa98,
+  0x12835b01,
+  0x243185be,
+  0x550c7dc3,
+  0x72be5d74,
+  0x80deb1fe,
+  0x9bdc06a7,
+  0xc19bf174,
+  0xe49b69c1,
+  0xefbe4786,
+  0x0fc19dc6,
+  0x240ca1cc,
+  0x2de92c6f,
+  0x4a7484aa,
+  0x5cb0a9dc,
+  0x76f988da,
+  0x983e5152,
+  0xa831c66d,
+  0xb00327c8,
+  0xbf597fc7,
+  0xc6e00bf3,
+  0xd5a79147,
+  0x06ca6351,
+  0x14292967,
+  0x27b70a85,
+  0x2e1b2138,
+  0x4d2c6dfc,
+  0x53380d13,
+  0x650a7354,
+  0x766a0abb,
+  0x81c2c92e,
+  0x92722c85,
+  0xa2bfe8a1,
+  0xa81a664b,
+  0xc24b8b70,
+  0xc76c51a3,
+  0xd192e819,
+  0xd6990624,
+  0xf40e3585,
+  0x106aa070,
+  0x19a4c116,
+  0x1e376c08,
+  0x2748774c,
+  0x34b0bcb5,
+  0x391c0cb3,
+  0x4ed8aa4a,
+  0x5b9cca4f,
+  0x682e6ff3,
+  0x748f82ee,
+  0x78a5636f,
+  0x84c87814,
+  0x8cc70208,
+  0x90befffa,
+  0xa4506ceb,
+  0xbef9a3f7,
+  0xc67178f2,
+]
+
+fn u32(x: Int64) -> Int64 {
+  Int64.bit_and(x, 0xFFFF_FFFF)
+}
+
+fn rotr32(x: Int64, n: Int) -> Int64 {
+  u32(Int64.bit_or(Int64.shift_right_unsigned(x, by: n), Int64.shift_left(x, by: 32 - n)))
+}
+
+fn shr32(x: Int64, n: Int) -> Int64 {
+  Int64.shift_right_unsigned(u32(x), by: n)
+}
+
+fn xor3(a: Int64, b: Int64, c: Int64) -> Int64 {
+  Int64.bit_xor(Int64.bit_xor(a, b), c)
+}
+
+fn get_w(w: Array[Int64], i: Int) -> Int64 {
+  Array.get(w, i) |> Option.or(0)
+}
+
+fn get_byte(bs: Bytes, i: Int) -> Int64 {
+  Int64.from_int(Bytes.get(bs, i) |> Option.or(0))
+}
+
+fn pad_message(msg: Bytes) -> Bytes {
+  len = Bytes.size(msg)
+  bit_len = Int64.from_int(len) * 8
+  # Append 0x80, then zeros until (total % 64) == 56, then 64-bit big-endian bit_len.
+  rem = (len + 1) % 64
+  zero_count = if rem <= 56 { 56 - rem } else { 64 - rem + 56 }
+  zeros = List.map(List.range(0, zero_count), |_| 0)
+  len_bytes = [
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(bit_len, by: 56), 0xFF)),
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(bit_len, by: 48), 0xFF)),
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(bit_len, by: 40), 0xFF)),
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(bit_len, by: 32), 0xFF)),
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(bit_len, by: 24), 0xFF)),
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(bit_len, by: 16), 0xFF)),
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(bit_len, by: 8), 0xFF)),
+    Int64.to_int(Int64.bit_and(bit_len, 0xFF)),
+  ]
+  suffix = Bytes.from_list([0x80, ..List.append(zeros, len_bytes)]) |> Option.or(Bytes.empty())
+  Bytes.append(msg, suffix)
+}
+
+fn expand_schedule(padded: Bytes, block_off: Int) -> Array[Int64] {
+  w0 = Array.repeat(Int64.from_int(0), 64)
+  w1 = List.fold(List.range(0, 16), w0, |arr, i| {
+    off = block_off + i * 4
+    word = Int64.bit_or(
+      Int64.bit_or(
+        Int64.shift_left(get_byte(padded, off), by: 24),
+        Int64.shift_left(get_byte(padded, off + 1), by: 16),
+      ),
+      Int64.bit_or(Int64.shift_left(get_byte(padded, off + 2), by: 8), get_byte(padded, off + 3)),
+    )
+    Array.set(arr, i, word)
+  })
+  List.fold(List.range(16, 64), w1, |arr, i| {
+    w15 = get_w(arr, i - 15)
+    w2 = get_w(arr, i - 2)
+    s0 = xor3(rotr32(w15, 7), rotr32(w15, 18), shr32(w15, 3))
+    s1 = xor3(rotr32(w2, 17), rotr32(w2, 19), shr32(w2, 10))
+    val = u32(get_w(arr, i - 16) + s0 + get_w(arr, i - 7) + s1)
+    Array.set(arr, i, val)
+  })
+}
+
+type State8(h0: Int64, h1: Int64, h2: Int64, h3: Int64, h4: Int64, h5: Int64, h6: Int64, h7: Int64)
+
+fn compress_block(k_arr: Array[Int64], st: State8, padded: Bytes, block_off: Int) -> State8 {
+  w = expand_schedule(padded, block_off)
+  after = List.fold(List.range(0, 64), st, |s, i| {
+    s1 = xor3(rotr32(s.h4, 6), rotr32(s.h4, 11), rotr32(s.h4, 25))
+    ch = Int64.bit_xor(Int64.bit_and(s.h4, s.h5), Int64.bit_and(u32(Int64.bit_not(s.h4)), s.h6))
+    temp1 = u32(s.h7 + s1 + ch + get_w(k_arr, i) + get_w(w, i))
+    s0 = xor3(rotr32(s.h0, 2), rotr32(s.h0, 13), rotr32(s.h0, 22))
+    maj = xor3(Int64.bit_and(s.h0, s.h1), Int64.bit_and(s.h0, s.h2), Int64.bit_and(s.h1, s.h2))
+    temp2 = u32(s0 + maj)
+    State8(
+      h0: u32(temp1 + temp2),
+      h1: s.h0,
+      h2: s.h1,
+      h3: s.h2,
+      h4: u32(s.h3 + temp1),
+      h5: s.h4,
+      h6: s.h5,
+      h7: s.h6,
+    )
+  })
+  State8(
+    h0: u32(st.h0 + after.h0),
+    h1: u32(st.h1 + after.h1),
+    h2: u32(st.h2 + after.h2),
+    h3: u32(st.h3 + after.h3),
+    h4: u32(st.h4 + after.h4),
+    h5: u32(st.h5 + after.h5),
+    h6: u32(st.h6 + after.h6),
+    h7: u32(st.h7 + after.h7),
+  )
+}
+
+fn word_be_bytes(w: Int64) -> List[Int] {
+  [
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(w, by: 24), 0xFF)),
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(w, by: 16), 0xFF)),
+    Int64.to_int(Int64.bit_and(Int64.shift_right_unsigned(w, by: 8), 0xFF)),
+    Int64.to_int(Int64.bit_and(w, 0xFF)),
+  ]
+}
+
+pub fn digest(msg: Bytes) -> List[Int] {
+  k_arr = Array.from_list(K_LIST)
+  padded = pad_message(msg)
+  num_blocks = Bytes.size(padded) / 64
+  init = State8(
+    h0: 0x6a09e667,
+    h1: 0xbb67ae85,
+    h2: 0x3c6ef372,
+    h3: 0xa54ff53a,
+    h4: 0x510e527f,
+    h5: 0x9b05688c,
+    h6: 0x1f83d9ab,
+    h7: 0x5be0cd19,
+  )
+  final_st = List.fold(
+    List.range(0, num_blocks),
+    init,
+    |st, idx| compress_block(k_arr, st, padded, idx * 64),
+  )
+  List.flatten(
+    [
+      word_be_bytes(final_st.h0),
+      word_be_bytes(final_st.h1),
+      word_be_bytes(final_st.h2),
+      word_be_bytes(final_st.h3),
+      word_be_bytes(final_st.h4),
+      word_be_bytes(final_st.h5),
+      word_be_bytes(final_st.h6),
+      word_be_bytes(final_st.h7),
+    ],
+  )
+}
+
+pub fn digest_bytes(msg: Bytes) -> Bytes {
+  Bytes.from_list(digest(msg)) |> Option.or(Bytes.empty())
+}

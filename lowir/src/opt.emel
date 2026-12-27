@@ -1,0 +1,468 @@
+# SSA optimization passes:
+# - Copy propagation
+# - Constant folding, algebraic simplification, and AddImm/SubImm immediate folding
+# - Constant branch folding & unreachable block pruning
+# - Dead code elimination (DCE)
+# Iterated to a fixed point.
+
+import Ir.{Block, Func, Inst, Module, Op, Term}
+import Std.Map.{Map}
+import Std.Set.{Set}
+
+fn resolve_copy(copies: Map[Int, Int], v: Int, fuel: Int) -> Int {
+  if fuel <= 0 {
+    v
+  } else {
+    Map.get(copies, v) match {
+      None -> v
+      Some(next) -> {
+        if next == v {
+          v
+        } else {
+          resolve_copy(copies, next, fuel - 1)
+        }
+      }
+    }
+  }
+}
+
+fn rewrite_val(copies: Map[Int, Int], v: Int) -> Int {
+  resolve_copy(copies, v, 32)
+}
+
+fn rewrite_op(copies: Map[Int, Int], op: Op) -> Op {
+  r = |v: Int| rewrite_val(copies, v)
+  op match {
+    Op.Const(n)                       -> Op.Const(n)
+    Op.Copy(a)                        -> Op.Copy(r(a))
+    Op.Add(a, b)                      -> Op.Add(r(a), r(b))
+    Op.AddImm(a, k)                   -> Op.AddImm(r(a), k)
+    Op.Sub(a, b)                      -> Op.Sub(r(a), r(b))
+    Op.SubImm(a, k)                   -> Op.SubImm(r(a), k)
+    Op.Mul(a, b)                      -> Op.Mul(r(a), r(b))
+    Op.Div(a, b)                      -> Op.Div(r(a), r(b))
+    Op.Rem(a, b)                      -> Op.Rem(r(a), r(b))
+    Op.Eq(a, b)                       -> Op.Eq(r(a), r(b))
+    Op.Ne(a, b)                       -> Op.Ne(r(a), r(b))
+    Op.Lt(a, b)                       -> Op.Lt(r(a), r(b))
+    Op.Le(a, b)                       -> Op.Le(r(a), r(b))
+    Op.Gt(a, b)                       -> Op.Gt(r(a), r(b))
+    Op.Ge(a, b)                       -> Op.Ge(r(a), r(b))
+    Op.BitAnd(a, b)                   -> Op.BitAnd(r(a), r(b))
+    Op.BitOr(a, b)                    -> Op.BitOr(r(a), r(b))
+    Op.BitXor(a, b)                   -> Op.BitXor(r(a), r(b))
+    Op.ShlImm(a, k)                   -> Op.ShlImm(r(a), k)
+    Op.Sxtw(a)                        -> Op.Sxtw(r(a))
+    Op.Select(cond:, tval:, fval:)    -> Op.Select(cond: r(cond), tval: r(tval), fval: r(fval))
+    Op.CondInc(base:, cond:)          -> Op.CondInc(base: r(base), cond: r(cond))
+    Op.FConst(bits)                   -> Op.FConst(bits)
+    Op.FAdd(a, b)                     -> Op.FAdd(r(a), r(b))
+    Op.FSub(a, b)                     -> Op.FSub(r(a), r(b))
+    Op.FMul(a, b)                     -> Op.FMul(r(a), r(b))
+    Op.FDiv(a, b)                     -> Op.FDiv(r(a), r(b))
+    Op.FMAdd(a, b, c)                 -> Op.FMAdd(r(a), r(b), r(c))
+    Op.FSqrt(a)                       -> Op.FSqrt(r(a))
+    Op.FFloor(a)                      -> Op.FFloor(r(a))
+    Op.FMin(a, b)                     -> Op.FMin(r(a), r(b))
+    Op.FLt(a, b)                      -> Op.FLt(r(a), r(b))
+    Op.FLe(a, b)                      -> Op.FLe(r(a), r(b))
+    Op.FGt(a, b)                      -> Op.FGt(r(a), r(b))
+    Op.FGe(a, b)                      -> Op.FGe(r(a), r(b))
+    Op.InBox3(x:, y:, z:, lo:, hi:)   -> Op.InBox3(x: r(x), y: r(y), z: r(z), lo: r(lo), hi: r(hi))
+    Op.InGrid3(fx:, fy:, fz:, zero:, nx:, ny:, nz:) -> Op.InGrid3(
+      fx: r(fx),
+      fy: r(fy),
+      fz: r(fz),
+      zero: r(zero),
+      nx: r(nx),
+      ny: r(ny),
+      nz: r(nz),
+    )
+    Op.I64ToF64(a)                    -> Op.I64ToF64(r(a))
+    Op.F64ToI64(a)                    -> Op.F64ToI64(r(a))
+    Op.SConst(bits)                   -> Op.SConst(bits)
+    Op.SAdd(a, b)                     -> Op.SAdd(r(a), r(b))
+    Op.SSub(a, b)                     -> Op.SSub(r(a), r(b))
+    Op.SMul(a, b)                     -> Op.SMul(r(a), r(b))
+    Op.SDiv(a, b)                     -> Op.SDiv(r(a), r(b))
+    Op.SMAdd(a, b, c)                 -> Op.SMAdd(r(a), r(b), r(c))
+    Op.SFloor(a)                      -> Op.SFloor(r(a))
+    Op.SMin(a, b)                     -> Op.SMin(r(a), r(b))
+    Op.SLt(a, b)                      -> Op.SLt(r(a), r(b))
+    Op.SLe(a, b)                      -> Op.SLe(r(a), r(b))
+    Op.SGt(a, b)                      -> Op.SGt(r(a), r(b))
+    Op.SGe(a, b)                      -> Op.SGe(r(a), r(b))
+    Op.SInBox3(x:, y:, z:, lo:, hi:)  -> Op.SInBox3(x: r(x), y: r(y), z: r(z), lo: r(lo), hi: r(hi))
+    Op.SInGrid3(fx:, fy:, fz:, zero:, nx:, ny:, nz:) -> Op.SInGrid3(
+      fx: r(fx),
+      fy: r(fy),
+      fz: r(fz),
+      zero: r(zero),
+      nx: r(nx),
+      ny: r(ny),
+      nz: r(nz),
+    )
+    Op.I64ToF32(a)                    -> Op.I64ToF32(r(a))
+    Op.F32ToI64(a)                    -> Op.F32ToI64(r(a))
+    Op.F64ToF32(a)                    -> Op.F64ToF32(r(a))
+    Op.F32ToF64(a)                    -> Op.F32ToF64(r(a))
+    Op.VLoad(base:, offset:)          -> Op.VLoad(base: r(base), offset:)
+    Op.VStore(base:, offset:, val:)   -> Op.VStore(base: r(base), offset:, val: r(val))
+    Op.VSplat(a)                      -> Op.VSplat(r(a))
+    Op.VPack(a, b)                    -> Op.VPack(r(a), r(b))
+    Op.VLo(a)                         -> Op.VLo(r(a))
+    Op.VHi(a)                         -> Op.VHi(r(a))
+    Op.VAdd(a, b)                     -> Op.VAdd(r(a), r(b))
+    Op.VSub(a, b)                     -> Op.VSub(r(a), r(b))
+    Op.VMul(a, b)                     -> Op.VMul(r(a), r(b))
+    Op.VDiv(a, b)                     -> Op.VDiv(r(a), r(b))
+    Op.VFloor(a)                      -> Op.VFloor(r(a))
+    Op.VMin(a, b)                     -> Op.VMin(r(a), r(b))
+    Op.VFma(acc:, lhs:, rhs:)         -> Op.VFma(acc: r(acc), lhs: r(lhs), rhs: r(rhs))
+    Op.VHAdd(a)                       -> Op.VHAdd(r(a))
+    Op.VCmge(a, b)                    -> Op.VCmge(r(a), r(b))
+    Op.VSubI64(a, b)                  -> Op.VSubI64(r(a), r(b))
+    Op.VAddI64(a, b)                  -> Op.VAddI64(r(a), r(b))
+    Op.VHAddI64(a)                    -> Op.VHAddI64(r(a))
+    Op.VStore3(base:, offset:, vx:, vy:, vz:) -> Op.VStore3(
+      base: r(base),
+      offset:,
+      vx: r(vx),
+      vy: r(vy),
+      vz: r(vz),
+    )
+    Op.V4Load(base:, offset:)         -> Op.V4Load(base: r(base), offset:)
+    Op.V4Store(base:, offset:, val:)  -> Op.V4Store(base: r(base), offset:, val: r(val))
+    Op.V4Load4Lane(base:, offset:, lane:) -> Op.V4Load4Lane(base: r(base), offset:, lane:)
+    Op.V4Store4(base:, offset:, vx:, vy:, vz:, vw:) -> Op.V4Store4(
+      base: r(base),
+      offset:,
+      vx: r(vx),
+      vy: r(vy),
+      vz: r(vz),
+      vw: r(vw),
+    )
+    Op.V4Splat(a)                     -> Op.V4Splat(r(a))
+    Op.V4Add(a, b)                    -> Op.V4Add(r(a), r(b))
+    Op.V4Sub(a, b)                    -> Op.V4Sub(r(a), r(b))
+    Op.V4Mul(a, b)                    -> Op.V4Mul(r(a), r(b))
+    Op.V4Div(a, b)                    -> Op.V4Div(r(a), r(b))
+    Op.V4Floor(a)                     -> Op.V4Floor(r(a))
+    Op.V4Min(a, b)                    -> Op.V4Min(r(a), r(b))
+    Op.V4Fma(acc:, lhs:, rhs:)        -> Op.V4Fma(acc: r(acc), lhs: r(lhs), rhs: r(rhs))
+    Op.V4HMin(a)                      -> Op.V4HMin(r(a))
+    Op.V4HAdd(a)                      -> Op.V4HAdd(r(a))
+    Op.V4Cmge(a, b)                   -> Op.V4Cmge(r(a), r(b))
+    Op.V4And(a, b)                    -> Op.V4And(r(a), r(b))
+    Op.V4SubI32(a, b)                 -> Op.V4SubI32(r(a), r(b))
+    Op.V4AddI32(a, b)                 -> Op.V4AddI32(r(a), r(b))
+    Op.V4HAddI32(a)                   -> Op.V4HAddI32(r(a))
+    Op.V4ToI32(a)                     -> Op.V4ToI32(r(a))
+    Op.V4LaneI32(a, lane)             -> Op.V4LaneI32(r(a), lane)
+    Op.LoadI64(base:, offset:)        -> Op.LoadI64(base: r(base), offset:)
+    Op.StoreI64(base:, offset:, val:) -> Op.StoreI64(base: r(base), offset:, val: r(val))
+    Op.LoadI32(base:, offset:)        -> Op.LoadI32(base: r(base), offset:)
+    Op.StoreI32(base:, offset:, val:) -> Op.StoreI32(base: r(base), offset:, val: r(val))
+    Op.LoadF64(base:, offset:)        -> Op.LoadF64(base: r(base), offset:)
+    Op.StoreF64(base:, offset:, val:) -> Op.StoreF64(base: r(base), offset:, val: r(val))
+    Op.LoadF32(base:, offset:)        -> Op.LoadF32(base: r(base), offset:)
+    Op.StoreF32(base:, offset:, val:) -> Op.StoreF32(base: r(base), offset:, val: r(val))
+    Op.LoadI64Idx(base:, idx:)        -> Op.LoadI64Idx(base: r(base), idx: r(idx))
+    Op.StoreI64Idx(base:, idx:, val:) -> Op.StoreI64Idx(base: r(base), idx: r(idx), val: r(val))
+    Op.LoadF64Idx(base:, idx:)        -> Op.LoadF64Idx(base: r(base), idx: r(idx))
+    Op.StoreF64Idx(base:, idx:, val:) -> Op.StoreF64Idx(base: r(base), idx: r(idx), val: r(val))
+    Op.PrefetchRead(base:)            -> Op.PrefetchRead(base: r(base))
+    Op.PrefetchWrite(base:)           -> Op.PrefetchWrite(base: r(base))
+    Op.Call(callee:, args:)           -> Op.Call(callee:, args: List.map(args, r))
+  }
+}
+
+fn rewrite_term(copies: Map[Int, Int], term: Term) -> Term {
+  r = |v: Int| rewrite_val(copies, v)
+  term match {
+    Term.Jump(target:, args:) -> Term.Jump(target:, args: List.map(args, r))
+    Term.Branch(cond:, then_target:, then_args:, else_target:, else_args:) -> {
+      Term.Branch(
+        cond: r(cond),
+        then_target:,
+        then_args: List.map(then_args, r),
+        else_target:,
+        else_args: List.map(else_args, r),
+      )
+    }
+    Term.Ret(v)               -> Term.Ret(r(v))
+    Term.Ret2(a, b)           -> Term.Ret2(r(a), r(b))
+  }
+}
+
+fn bool_to_i64(b: Bool) -> Int64 {
+  if b { Int64.from_int(1) } else { Int64.from_int(0) }
+}
+
+fn fits_imm12(v: Int64) -> Bool {
+  v >= Int64.from_int(0) && v <= Int64.from_int(4095)
+}
+
+fn fold_op(consts: Map[Int, Int64], op: Op) -> Op {
+  z = Int64.from_int(0)
+  one = Int64.from_int(1)
+  op match {
+    Op.Add(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(x + y)
+      (Some(x), None) -> {
+        if x == z {
+          Op.Copy(b)
+        } else if fits_imm12(x) {
+          Op.AddImm(b, Int64.to_int(x))
+        } else {
+          op
+        }
+      }
+      (None, Some(y)) -> {
+        if y == z {
+          Op.Copy(a)
+        } else if fits_imm12(y) {
+          Op.AddImm(a, Int64.to_int(y))
+        } else {
+          op
+        }
+      }
+      (None, None)       -> op
+    }
+    Op.AddImm(a, k) -> Map.get(consts, a) match {
+      Some(x) -> Op.Const(x + Int64.from_int(k))
+      None    -> if k == 0 { Op.Copy(a) } else { op }
+    }
+    Op.Sub(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(x - y)
+      (None, Some(y)) -> {
+        if y == z {
+          Op.Copy(a)
+        } else if fits_imm12(y) {
+          Op.SubImm(a, Int64.to_int(y))
+        } else {
+          op
+        }
+      }
+      _                  -> if a == b { Op.Const(z) } else { op }
+    }
+    Op.SubImm(a, k) -> Map.get(consts, a) match {
+      Some(x) -> Op.Const(x - Int64.from_int(k))
+      None    -> if k == 0 { Op.Copy(a) } else { op }
+    }
+    Op.Mul(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(x * y)
+      (Some(x), None) -> {
+        if x == z {
+          Op.Const(z)
+        } else if x == one {
+          Op.Copy(b)
+        } else if x == Int64.from_int(2) {
+          Op.ShlImm(b, 1)
+        } else if x == Int64.from_int(4) {
+          Op.ShlImm(b, 2)
+        } else if x == Int64.from_int(8) {
+          Op.ShlImm(b, 3)
+        } else if x == Int64.from_int(16) {
+          Op.ShlImm(b, 4)
+        } else if x == Int64.from_int(32) {
+          Op.ShlImm(b, 5)
+        } else {
+          op
+        }
+      }
+      (None, Some(y)) -> {
+        if y == z {
+          Op.Const(z)
+        } else if y == one {
+          Op.Copy(a)
+        } else if y == Int64.from_int(2) {
+          Op.ShlImm(a, 1)
+        } else if y == Int64.from_int(4) {
+          Op.ShlImm(a, 2)
+        } else if y == Int64.from_int(8) {
+          Op.ShlImm(a, 3)
+        } else if y == Int64.from_int(16) {
+          Op.ShlImm(a, 4)
+        } else if y == Int64.from_int(32) {
+          Op.ShlImm(a, 5)
+        } else {
+          op
+        }
+      }
+      (None, None)       -> op
+    }
+    Op.Div(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> if y != z { Op.Const(x / y) } else { op }
+      (None, Some(y))    -> if y == one { Op.Copy(a) } else { op }
+      _                  -> op
+    }
+    Op.Rem(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> if y != z { Op.Const(x % y) } else { op }
+      _                  -> op
+    }
+    Op.Eq(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(bool_to_i64(x == y))
+      _                  -> if a == b { Op.Const(one) } else { op }
+    }
+    Op.Ne(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(bool_to_i64(x != y))
+      _                  -> if a == b { Op.Const(z) } else { op }
+    }
+    Op.Lt(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(bool_to_i64(x < y))
+      _                  -> if a == b { Op.Const(z) } else { op }
+    }
+    Op.Le(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(bool_to_i64(x <= y))
+      _                  -> if a == b { Op.Const(one) } else { op }
+    }
+    Op.Gt(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(bool_to_i64(x > y))
+      _                  -> if a == b { Op.Const(z) } else { op }
+    }
+    Op.Ge(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(bool_to_i64(x >= y))
+      _                  -> if a == b { Op.Const(one) } else { op }
+    }
+    Op.BitAnd(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(Int64.bit_and(x, y))
+      (Some(x), None)    -> if x == z { Op.Const(z) } else { op }
+      (None, Some(y))    -> if y == z { Op.Const(z) } else { op }
+      (None, None)       -> if a == b { Op.Copy(a) } else { op }
+    }
+    Op.BitOr(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(Int64.bit_or(x, y))
+      (Some(x), None)    -> if x == z { Op.Copy(b) } else { op }
+      (None, Some(y))    -> if y == z { Op.Copy(a) } else { op }
+      (None, None)       -> if a == b { Op.Copy(a) } else { op }
+    }
+    Op.BitXor(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
+      (Some(x), Some(y)) -> Op.Const(Int64.bit_xor(x, y))
+      (Some(x), None)    -> if x == z { Op.Copy(b) } else { op }
+      (None, Some(y))    -> if y == z { Op.Copy(a) } else { op }
+      (None, None)       -> if a == b { Op.Const(z) } else { op }
+    }
+    _ -> op
+  }
+}
+
+fn fold_term(consts: Map[Int, Int64], term: Term) -> Term {
+  term match {
+    Term.Branch(cond:, then_target:, then_args:, else_target:, else_args:) -> {
+      Map.get(consts, cond) match {
+        Some(c) -> {
+          if c != Int64.from_int(0) {
+            Term.Jump(target: then_target, args: then_args)
+          } else {
+            Term.Jump(target: else_target, args: else_args)
+          }
+        }
+        None -> term
+      }
+    }
+    _ -> term
+  }
+}
+
+fn collect_consts_and_copies(func: Func) -> (Map[Int, Int64], Map[Int, Int]) {
+  List.fold(
+    func.blocks,
+    (Map.empty(), Map.empty()),
+    |acc, block| List.fold(block.insts, acc, |state, inst| {
+      (consts, copies) = state
+      inst.op match {
+        Op.Const(n)  -> (Map.insert(consts, inst.dst, n), copies)
+        Op.Copy(src) -> (consts, Map.insert(copies, inst.dst, src))
+        _            -> state
+      }
+    }),
+  )
+}
+
+fn copy_and_const_pass(func: Func) -> Func {
+  (consts, copies) = collect_consts_and_copies(func)
+  blocks1 = List.map(func.blocks, |block| {
+    insts1 = List.map(block.insts, |inst| {
+      op1 = rewrite_op(copies, inst.op)
+      op2 = fold_op(consts, op1)
+      Inst(dst: inst.dst, ty: inst.ty, op: op2)
+    })
+    term1 = fold_term(consts, rewrite_term(copies, block.term))
+    Block(insts: insts1, term: term1, ..block)
+  })
+  Func(blocks: blocks1, ..func)
+}
+
+fn reachable_dfs(block_map: Map[Int, Block], worklist: List[Int], visited: Set[Int]) -> Set[Int] {
+  worklist match {
+    [] -> visited
+    [bid, ..rest] -> {
+      if Set.contains(visited, bid) {
+        reachable_dfs(block_map, rest, visited)
+      } else {
+        visited1 = Set.insert(visited, bid)
+        succs = Map.get(block_map, bid) match {
+          None    -> []
+          Some(b) -> Ir.term_successors(b.term)
+        }
+        reachable_dfs(block_map, List.append(succs, rest), visited1)
+      }
+    }
+  }
+}
+
+fn prune_unreachable_blocks(func: Func) -> Func {
+  func.blocks match {
+    [] -> func
+    [entry, ..] -> {
+      block_map = List.fold(func.blocks, Map.empty(), |m, b| Map.insert(m, b.id, b))
+      reach = reachable_dfs(block_map, [entry.id], Set.empty())
+      blocks1 = List.filter(func.blocks, |b| Set.contains(reach, b.id))
+      Func(blocks: blocks1, ..func)
+    }
+  }
+}
+
+fn dce_pass(func: Func) -> Func {
+  used = List.fold(func.blocks, Set.empty(), |acc, block| {
+    s1 = List.fold(
+      block.insts,
+      acc,
+      |s, inst| List.fold(Ir.op_uses(inst.op), s, |st, v| Set.insert(st, v)),
+    )
+    List.fold(Ir.term_uses(block.term), s1, |st, v| Set.insert(st, v))
+  })
+  blocks1 = List.map(func.blocks, |block| {
+    insts1 = List.filter(
+      block.insts,
+      |inst| Set.contains(used, inst.dst) || Ir.is_pure_op(inst.op) == False,
+    )
+    Block(insts: insts1, ..block)
+  })
+  Func(blocks: blocks1, ..func)
+}
+
+fn optimize_func_iter(func: Func, remaining: Int) -> Func {
+  if remaining <= 0 {
+    func
+  } else {
+    next = func
+      |> copy_and_const_pass
+      |> prune_unreachable_blocks
+      |> dce_pass
+    if next == func {
+      next
+    } else {
+      optimize_func_iter(next, remaining - 1)
+    }
+  }
+}
+
+pub fn optimize_func(func: Func) -> Func {
+  optimize_func_iter(func, 16)
+}
+
+pub fn optimize_module(m: Module) -> Module {
+  Module(funcs: List.map(m.funcs, optimize_func))
+}
