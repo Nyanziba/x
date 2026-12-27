@@ -69,12 +69,51 @@ fn thread_jumps(insts: List[Arm64Inst]) -> List[Arm64Inst] {
 fn peephole_pass(insts: List[Arm64Inst], acc: List[Arm64Inst]) -> List[Arm64Inst] {
   insts match {
     []             -> List.reverse(acc)
-    # Remove self moves
+    # Eliminate zero-immediate AddImm/SubImm -> MovReg (dropped if dst == src)
+    [Arm64Inst.AddImm(dst:, src:, imm12: 0), ..rest] -> {
+      if dst == src {
+        peephole_pass(rest, acc)
+      } else {
+        peephole_pass(rest, [Arm64Inst.MovReg(dst:, src:), ..acc])
+      }
+    }
+    [Arm64Inst.SubImm(dst:, src:, imm12: 0), ..rest] -> {
+      if dst == src {
+        peephole_pass(rest, acc)
+      } else {
+        peephole_pass(rest, [Arm64Inst.MovReg(dst:, src:), ..acc])
+      }
+    }
+    # Remove self moves & round-trip scalar moves (`mov rA, rB; mov rB, rA` -> `mov rA, rB`)
+    [Arm64Inst.MovReg(dst: d1, src: s1), Arm64Inst.MovReg(dst: d2, src: s2), ..rest] -> {
+      if d1 == s1 {
+        peephole_pass([Arm64Inst.MovReg(dst: d2, src: s2), ..rest], acc)
+      } else if d2 == s1 && s2 == d1 {
+        peephole_pass(rest, [Arm64Inst.MovReg(dst: d1, src: s1), ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.MovReg(dst: d2, src: s2), ..rest],
+          [Arm64Inst.MovReg(dst: d1, src: s1), ..acc],
+        )
+      }
+    }
     [Arm64Inst.MovReg(dst:, src:), ..rest] -> {
       if dst == src {
         peephole_pass(rest, acc)
       } else {
         peephole_pass(rest, [Arm64Inst.MovReg(dst:, src:), ..acc])
+      }
+    }
+    [Arm64Inst.FMovReg(dst: d1, src: s1), Arm64Inst.FMovReg(dst: d2, src: s2), ..rest] -> {
+      if d1 == s1 {
+        peephole_pass([Arm64Inst.FMovReg(dst: d2, src: s2), ..rest], acc)
+      } else if d2 == s1 && s2 == d1 {
+        peephole_pass(rest, [Arm64Inst.FMovReg(dst: d1, src: s1), ..acc])
+      } else {
+        peephole_pass(
+          [Arm64Inst.FMovReg(dst: d2, src: s2), ..rest],
+          [Arm64Inst.FMovReg(dst: d1, src: s1), ..acc],
+        )
       }
     }
     [Arm64Inst.FMovReg(dst:, src:), ..rest] -> {

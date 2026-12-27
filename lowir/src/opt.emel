@@ -1,6 +1,8 @@
 # SSA optimization passes:
 # - Copy propagation
-# - Constant folding, algebraic simplification, and AddImm/SubImm immediate folding
+# - Constant folding, algebraic simplification, strength reduction, AddImm/SubImm coalescing
+# - FMA fusion (FAdd(FMul(a, b), c) -> FMAdd, SAdd(SMul(a, b), c) -> SMAdd)
+# - Local Common Subexpression Elimination (CSE) with commutative canonicalization
 # - Constant branch folding & unreachable block pruning
 # - Dead code elimination (DCE)
 # Iterated to a fixed point.
@@ -203,9 +205,32 @@ fn fits_imm12(v: Int64) -> Bool {
   v >= Int64.from_int(0) && v <= Int64.from_int(4095)
 }
 
-fn fold_op(consts: Map[Int, Int64], op: Op) -> Op {
+fn mul_pow2_shift(x: Int64) -> Option[Int] {
+  if x == Int64.from_int(2) {
+    Some(1)
+  } else if x == Int64.from_int(4) {
+    Some(2)
+  } else if x == Int64.from_int(8) {
+    Some(3)
+  } else if x == Int64.from_int(16) {
+    Some(4)
+  } else if x == Int64.from_int(32) {
+    Some(5)
+  } else if x == Int64.from_int(64) {
+    Some(6)
+  } else if x == Int64.from_int(128) {
+    Some(7)
+  } else if x == Int64.from_int(256) {
+    Some(8)
+  } else {
+    None
+  }
+}
+
+fn fold_op(consts: Map[Int, Int64], defs: Map[Int, Op], op: Op) -> Op {
   z = Int64.from_int(0)
   one = Int64.from_int(1)
+  neg_one = Int64.from_int(-1)
   op match {
     Op.Add(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
       (Some(x), Some(y)) -> Op.Const(x + y)
@@ -231,7 +256,16 @@ fn fold_op(consts: Map[Int, Int64], op: Op) -> Op {
     }
     Op.AddImm(a, k) -> Map.get(consts, a) match {
       Some(x) -> Op.Const(x + Int64.from_int(k))
-      None    -> if k == 0 { Op.Copy(a) } else { op }
+      None -> {
+        if k == 0 {
+          Op.Copy(a)
+        } else {
+          Map.get(defs, a) match {
+            Some(Op.AddImm(base, k1)) where k1 + k <= 4095 -> Op.AddImm(base, k1 + k)
+            _                                              -> op
+          }
+        }
+      }
     }
     Op.Sub(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
       (Some(x), Some(y)) -> Op.Const(x - y)
@@ -248,7 +282,16 @@ fn fold_op(consts: Map[Int, Int64], op: Op) -> Op {
     }
     Op.SubImm(a, k) -> Map.get(consts, a) match {
       Some(x) -> Op.Const(x - Int64.from_int(k))
-      None    -> if k == 0 { Op.Copy(a) } else { op }
+      None -> {
+        if k == 0 {
+          Op.Copy(a)
+        } else {
+          Map.get(defs, a) match {
+            Some(Op.SubImm(base, k1)) where k1 + k <= 4095 -> Op.SubImm(base, k1 + k)
+            _                                              -> op
+          }
+        }
+      }
     }
     Op.Mul(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
       (Some(x), Some(y)) -> Op.Const(x * y)
@@ -257,18 +300,11 @@ fn fold_op(consts: Map[Int, Int64], op: Op) -> Op {
           Op.Const(z)
         } else if x == one {
           Op.Copy(b)
-        } else if x == Int64.from_int(2) {
-          Op.ShlImm(b, 1)
-        } else if x == Int64.from_int(4) {
-          Op.ShlImm(b, 2)
-        } else if x == Int64.from_int(8) {
-          Op.ShlImm(b, 3)
-        } else if x == Int64.from_int(16) {
-          Op.ShlImm(b, 4)
-        } else if x == Int64.from_int(32) {
-          Op.ShlImm(b, 5)
         } else {
-          op
+          mul_pow2_shift(x) match {
+            Some(sh) -> Op.ShlImm(b, sh)
+            None     -> op
+          }
         }
       }
       (None, Some(y)) -> {
@@ -276,21 +312,38 @@ fn fold_op(consts: Map[Int, Int64], op: Op) -> Op {
           Op.Const(z)
         } else if y == one {
           Op.Copy(a)
-        } else if y == Int64.from_int(2) {
-          Op.ShlImm(a, 1)
-        } else if y == Int64.from_int(4) {
-          Op.ShlImm(a, 2)
-        } else if y == Int64.from_int(8) {
-          Op.ShlImm(a, 3)
-        } else if y == Int64.from_int(16) {
-          Op.ShlImm(a, 4)
-        } else if y == Int64.from_int(32) {
-          Op.ShlImm(a, 5)
         } else {
-          op
+          mul_pow2_shift(y) match {
+            Some(sh) -> Op.ShlImm(a, sh)
+            None     -> op
+          }
         }
       }
       (None, None)       -> op
+    }
+    Op.ShlImm(a, k) -> {
+      if k == 0 {
+        Op.Copy(a)
+      } else {
+        Map.get(consts, a) match {
+          Some(x) -> Op.Const(Int64.shift_left(x, k))
+          None    -> op
+        }
+      }
+    }
+    Op.FAdd(a, b) -> Map.get(defs, a) match {
+      Some(Op.FMul(x, y)) -> Op.FMAdd(x, y, b)
+      _ -> Map.get(defs, b) match {
+        Some(Op.FMul(x, y)) -> Op.FMAdd(x, y, a)
+        _                   -> op
+      }
+    }
+    Op.SAdd(a, b) -> Map.get(defs, a) match {
+      Some(Op.SMul(x, y)) -> Op.SMAdd(x, y, b)
+      _ -> Map.get(defs, b) match {
+        Some(Op.SMul(x, y)) -> Op.SMAdd(x, y, a)
+        _                   -> op
+      }
     }
     Op.Div(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
       (Some(x), Some(y)) -> if y != z { Op.Const(x / y) } else { op }
@@ -327,9 +380,9 @@ fn fold_op(consts: Map[Int, Int64], op: Op) -> Op {
     }
     Op.BitAnd(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
       (Some(x), Some(y)) -> Op.Const(Int64.bit_and(x, y))
-      (Some(x), None)    -> if x == z { Op.Const(z) } else { op }
-      (None, Some(y))    -> if y == z { Op.Const(z) } else { op }
-      (None, None)       -> if a == b { Op.Copy(a) } else { op }
+      (Some(x), None) -> if x == z { Op.Const(z) } else if x == neg_one { Op.Copy(b) } else { op }
+      (None, Some(y)) -> if y == z { Op.Const(z) } else if y == neg_one { Op.Copy(a) } else { op }
+      (None, None)    -> if a == b { Op.Copy(a) } else { op }
     }
     Op.BitOr(a, b) -> (Map.get(consts, a), Map.get(consts, b)) match {
       (Some(x), Some(y)) -> Op.Const(Int64.bit_or(x, y))
@@ -365,31 +418,75 @@ fn fold_term(consts: Map[Int, Int64], term: Term) -> Term {
   }
 }
 
-fn collect_consts_and_copies(func: Func) -> (Map[Int, Int64], Map[Int, Int]) {
+fn collect_consts_copies_and_defs(func: Func) -> (Map[Int, Int64], Map[Int, Int], Map[Int, Op]) {
   List.fold(
     func.blocks,
-    (Map.empty(), Map.empty()),
+    (Map.empty(), Map.empty(), Map.empty()),
     |acc, block| List.fold(block.insts, acc, |state, inst| {
-      (consts, copies) = state
+      (consts, copies, defs) = state
+      defs1 = Map.insert(defs, inst.dst, inst.op)
       inst.op match {
-        Op.Const(n)  -> (Map.insert(consts, inst.dst, n), copies)
-        Op.Copy(src) -> (consts, Map.insert(copies, inst.dst, src))
-        _            -> state
+        Op.Const(n)  -> (Map.insert(consts, inst.dst, n), copies, defs1)
+        Op.Copy(src) -> (consts, Map.insert(copies, inst.dst, src), defs1)
+        _            -> (consts, copies, defs1)
       }
     }),
   )
 }
 
+fn cse_key(op: Op) -> Option[String] {
+  comm = |tag: String, a: Int, b: Int| {
+    (lo, hi) = if a <= b { (a, b) } else { (b, a) }
+    Some("#{tag}:#{lo}:#{hi}")
+  }
+  op match {
+    Op.Add(a, b)    -> comm("add", a, b)
+    Op.AddImm(a, k) -> Some("addi:#{a}:#{k}")
+    Op.Sub(a, b)    -> Some("sub:#{a}:#{b}")
+    Op.SubImm(a, k) -> Some("subi:#{a}:#{k}")
+    Op.Mul(a, b)    -> comm("mul", a, b)
+    Op.BitAnd(a, b) -> comm("and", a, b)
+    Op.BitOr(a, b)  -> comm("or", a, b)
+    Op.BitXor(a, b) -> comm("xor", a, b)
+    Op.ShlImm(a, k) -> Some("shli:#{a}:#{k}")
+    Op.FAdd(a, b)   -> comm("fadd", a, b)
+    Op.FSub(a, b)   -> Some("fsub:#{a}:#{b}")
+    Op.FMul(a, b)   -> comm("fmul", a, b)
+    Op.SAdd(a, b)   -> comm("sadd", a, b)
+    Op.SSub(a, b)   -> Some("ssub:#{a}:#{b}")
+    Op.SMul(a, b)   -> comm("smul", a, b)
+    Op.VAdd(a, b)   -> comm("vadd", a, b)
+    Op.VMul(a, b)   -> comm("vmul", a, b)
+    Op.V4Add(a, b)  -> comm("v4add", a, b)
+    Op.V4Mul(a, b)  -> comm("v4mul", a, b)
+    _               -> None
+  }
+}
+
+fn local_cse_block(block: Block) -> Block {
+  (_, rev_insts) = List.fold(block.insts, (Map.empty(), []), |state, inst| {
+    (seen, acc) = state
+    cse_key(inst.op) match {
+      None -> (seen, [inst, ..acc])
+      Some(k) -> Map.get(seen, k) match {
+        Some(prev) -> (seen, [Inst(dst: inst.dst, ty: inst.ty, op: Op.Copy(prev)), ..acc])
+        None       -> (Map.insert(seen, k, inst.dst), [inst, ..acc])
+      }
+    }
+  })
+  Block(insts: List.reverse(rev_insts), ..block)
+}
+
 fn copy_and_const_pass(func: Func) -> Func {
-  (consts, copies) = collect_consts_and_copies(func)
+  (consts, copies, defs) = collect_consts_copies_and_defs(func)
   blocks1 = List.map(func.blocks, |block| {
     insts1 = List.map(block.insts, |inst| {
       op1 = rewrite_op(copies, inst.op)
-      op2 = fold_op(consts, op1)
+      op2 = fold_op(consts, defs, op1)
       Inst(dst: inst.dst, ty: inst.ty, op: op2)
     })
     term1 = fold_term(consts, rewrite_term(copies, block.term))
-    Block(insts: insts1, term: term1, ..block)
+    local_cse_block(Block(insts: insts1, term: term1, ..block))
   })
   Func(blocks: blocks1, ..func)
 }

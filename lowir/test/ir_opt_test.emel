@@ -1,4 +1,4 @@
-import Ir.{Block, Func, Inst, Module, Op, Term, Ty, i64_param, inst_i64}
+import Ir.{Block, Func, Inst, Module, Op, Param, Term, Ty, i64_param, inst_i64}
 import Opt
 import Samples
 import Verify.{VerifyError}
@@ -120,5 +120,69 @@ fn optimizer_preserves_side_effecting_calls() {
   List.head(opt.blocks) match {
     None     -> assert False
     Some(b0) -> assert List.length(b0.insts) == 2
+  }
+}
+
+@test
+fn optimizer_performs_cse_fma_fusion_and_addimm_coalescing() {
+  # 1. Local CSE with commutative Add(a, b) == Add(b, a) + AddImm coalescing
+  f = Func(
+    name: "cse_and_imm",
+    params: [i64_param(0), i64_param(1)],
+    ret_ty: Ty.Int,
+    blocks: [
+      Block(
+        id: 0,
+        params: [],
+        insts: [
+          inst_i64(2, Op.Add(0, 1)),
+          inst_i64(3, Op.Add(1, 0)),
+          inst_i64(4, Op.AddImm(2, 10)),
+          inst_i64(5, Op.AddImm(4, 20)),
+          inst_i64(6, Op.Add(3, 5)),
+        ],
+        term: Term.Ret(6),
+      ),
+    ],
+  )
+  opt = Opt.optimize_func(f)
+  assert verify_ok(opt)
+  List.head(opt.blocks) match {
+    None -> assert False
+    Some(b0) -> {
+      # 5 insts -> 3 insts: Add(0,1), AddImm(2,30), Add(2,5)
+      assert List.length(b0.insts) == 3
+    }
+  }
+
+  # 2. FMA fusion: FAdd(FMul(a, b), c) -> FMAdd(a, b, c)
+  f_fma = Func(
+    name: "fma_fuse",
+    params: [Param(id: 0, ty: Ty.Float), Param(id: 1, ty: Ty.Float), Param(id: 2, ty: Ty.Float)],
+    ret_ty: Ty.Float,
+    blocks: [
+      Block(
+        id: 0,
+        params: [],
+        insts: [
+          Inst(dst: 3, ty: Ty.Float, op: Op.FMul(0, 1)),
+          Inst(dst: 4, ty: Ty.Float, op: Op.FAdd(3, 2)),
+        ],
+        term: Term.Ret(4),
+      ),
+    ],
+  )
+  opt_fma = Opt.optimize_func(f_fma)
+  assert verify_ok(opt_fma)
+  List.head(opt_fma.blocks) match {
+    None -> assert False
+    Some(b0) -> {
+      # FMul + FAdd collapses to a single FMAdd(0, 1, 2)!
+      assert List.length(b0.insts) == 1
+      List.head(b0.insts) match {
+        Some(Inst(op: Op.FMAdd(0, 1, 2), ..)) -> assert True
+        _                                     -> assert False
+      }
+    }
   }
 }
