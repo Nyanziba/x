@@ -1,0 +1,92 @@
+import Std.Bytes.{Bytes}
+import Std.Exit.{Exit, Success, Failure}
+import Std.Random.{Random}
+import Std.State.{State}
+import Handshake
+
+handler FixedRandom: Random {
+  fn int() {
+    st <- State[List[Int]]
+    st.get() match {
+      [n, ..rest] -> {
+        st.set(rest)
+        n
+      }
+      [] -> 0
+    }
+  }
+  fn float() { 0.0 }
+}
+
+@test
+fn rfc_accept_value() {
+  assert Handshake.accept_value("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+@test
+fn client_request_contains_required_headers() {
+  req = Handshake.client_request("example.com", "/chat", "dGhlIHNhbXBsZSBub25jZQ==")
+  text = req.decode_utf8().or("")
+  assert text.starts_with("GET /chat HTTP/1.1\r\n")
+  assert text.contains("Host: example.com\r\n")
+  assert text.contains("Upgrade: websocket\r\n")
+  assert text.contains("Connection: Upgrade\r\n")
+  assert text.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+  assert text.contains("Sec-WebSocket-Version: 13\r\n")
+  assert text.ends_with("\r\n\r\n")
+}
+
+@test
+fn validate_response_accepts_101() {
+  key = "dGhlIHNhbXBsZSBub25jZQ=="
+  accept = Handshake.accept_value(key)
+  headers = String.concat(
+    [
+      "HTTP/1.1 101 Switching Protocols\r\n",
+      "Upgrade: websocket\r\n",
+      "Connection: Upgrade\r\n",
+      "Sec-WebSocket-Accept: #{accept}\r\n",
+      "\r\n",
+    ],
+  )
+  Exit.attempt(|| Handshake.validate_response(headers, key)) match {
+    Success(_) -> assert True
+    Failure(_) -> assert False
+  }
+}
+
+@test
+fn validate_response_rejects_bad_accept() {
+  headers = String.concat(
+    [
+      "HTTP/1.1 101 Switching Protocols\r\n",
+      "Upgrade: websocket\r\n",
+      "Connection: Upgrade\r\n",
+      "Sec-WebSocket-Accept: xxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n",
+      "\r\n",
+    ],
+  )
+  Exit.attempt(|| Handshake.validate_response(headers, "dGhlIHNhbXBsZSBub25jZQ==")) match {
+    Success(_) -> assert False
+    Failure(_) -> assert True
+  }
+}
+
+@test
+fn split_head_keeps_bytes_after_blank_line() {
+  buf = Bytes.encode_utf8("HTTP/1.1 101 Switching Protocols\r\n\r\nXYZ")
+  Handshake.split_head(buf) match {
+    None -> assert False
+    Some(parts) -> {
+      (head, rest) = parts
+      assert rest.decode_utf8() == Some("XYZ")
+      assert head.decode_utf8().or("").ends_with("\r\n\r\n")
+    }
+  }
+}
+
+@test
+fn fresh_key_is_24_base64_chars() {
+  (key, _) = State.run([1, 2, 3, 4], || with FixedRandom { Handshake.fresh_key() })
+  assert key.byte_size() == 24
+}

@@ -1,0 +1,90 @@
+import Std.Queue.{Queue, QueueClosed}
+import Std.Task.{Task}
+import Std.Deferred.{Deferred}
+import Std.Exit.{Exit, Success, Failure}
+import Lib
+
+@test
+fn collect_takes_values_until_close() {
+  xs = with q = Queue(capacity: 2) {
+    with tasks = Task.Group {
+      tasks.start(|| {
+        [1, 2, 3, 4].each(|n| q.offer(n))
+        q.close()
+      })
+      Lib.collect(q)
+    }
+  }
+  assert xs == [1, 2, 3, 4]
+}
+
+@test
+fn foreach_applies_until_close() {
+  seen = with out = Queue(capacity: 8) {
+    with q = Queue(capacity: 2) {
+      with tasks = Task.Group {
+        tasks.start(|| {
+          ["a", "b", "c"].each(|s| q.offer(s))
+          q.close()
+        })
+        Lib.foreach(q, |s| {
+          out.offer(s)
+        })
+        out.close()
+      }
+    }
+    Lib.collect(out)
+  }
+  assert seen == ["a", "b", "c"]
+}
+
+@test
+fn pipe_closes_the_destination() {
+  xs = with from = Queue(capacity: 2), to = Queue(capacity: 2) {
+    with tasks = Task.Group {
+      tasks.start(|| {
+        [10, 20].each(|n| from.offer(n))
+        from.close()
+      })
+      tasks.start(|| Lib.pipe(from, to))
+      Lib.collect(to)
+    }
+  }
+  assert xs == [10, 20]
+}
+
+@test
+fn offer_waits_while_full_then_proceeds() {
+  # capacity 1: the second offer waits until a take frees a slot (backpressure).
+  xs = with q = Queue(capacity: 1), ready = Deferred {
+    with tasks = Task.Group {
+      tasks.start(|| {
+        q.offer(1)
+        ready.complete(())
+        q.offer(2)
+        q.close()
+      })
+      tasks.start(|| {
+        ready.await()
+        first = q.take()
+        second = q.take()
+        [first, second]
+      }).join()
+    }
+  }
+  assert xs == [1, 2]
+}
+
+@test
+fn take_after_close_and_drain_fails() {
+  result = with q = Queue(capacity: 2) {
+    assert q.try_offer(1)
+    q.close()
+    assert q.poll() == Some(1)
+    Exit.attempt(|| q.take())
+  }
+  result match {
+    Success(_) -> assert False
+    Failure(_) -> assert True
+  }
+}
