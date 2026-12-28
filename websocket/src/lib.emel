@@ -104,9 +104,11 @@ pub fn open_with[A, E, R](
   Handshake.validate_response(head_text, offer.key) escape {
     Handshake.HandshakeError(message:) -> fail WsError(message:)
   }
-  with incoming = Queue[Event.Event](capacity: inbox_capacity), outgoing = Queue[Frame.Frame](
-    capacity: outbox_capacity,
-  ), tasks = Task.Group {
+  with (
+    incoming = Queue[Event.Event](capacity: inbox_capacity),
+    outgoing = Queue[Frame.Frame](capacity: outbox_capacity),
+    tasks = Task.Group,
+  ) {
     tasks.start(|| {
       read_loop(conn, leftover, None, Bytes.empty(), incoming, outgoing)
       incoming.close()
