@@ -1,0 +1,142 @@
+import CodePoint
+import Lib
+
+@test
+fn replace_changes_every_occurrence() {
+  assert Lib.replace("a-b-c", "-", "+") == "a+b+c"
+  assert Lib.replace("aaa", "aa", "b") == "ba"
+  assert Lib.replace("a-b", "-", "") == "ab"
+  assert Lib.replace("a", "a", "aa") == "aa"
+  assert Lib.replace("東京都", "京", "西") == "東西都"
+  assert Lib.replace("abc", "x", "y") == "abc"
+  assert Lib.replace("", "x", "y") == ""
+}
+
+@test
+fn replace_of_an_empty_string_changes_nothing() {
+  assert Lib.replace("abc", "", "-") == "abc"
+}
+
+@test
+fn split_once_cuts_at_the_first_separator() {
+  assert Lib.split_once("key=a=b", "=") == Some(("key", "a=b"))
+  assert Lib.split_once("=", "=") == Some(("", ""))
+  assert Lib.split_once("aaa", "aa") == Some(("", "a"))
+  assert Lib.split_once("a, b, c", ", ") == Some(("a", "b, c"))
+  assert Lib.split_once("key", "=") == None
+  assert Lib.split_once("", "=") == None
+  assert Lib.split_once("ab", "") == Some(("", "ab"))
+}
+
+@test
+fn strip_removes_one_prefix_or_suffix() {
+  assert Lib.strip_prefix("v1.2", "v") == Some("1.2")
+  assert Lib.strip_prefix("aaa", "aa") == Some("a")
+  assert Lib.strip_prefix("a", "a") == Some("")
+  assert Lib.strip_prefix("東京", "東") == Some("京")
+  assert Lib.strip_prefix("1.2", "v") == None
+  assert Lib.strip_prefix("a", "") == Some("a")
+  assert Lib.strip_suffix("main.emel", ".emel") == Some("main")
+  assert Lib.strip_suffix("aaa", "aa") == Some("a")
+  assert Lib.strip_suffix("東京", "京") == Some("東")
+  assert Lib.strip_suffix("main", ".emel") == None
+  assert Lib.strip_suffix("a", "") == Some("a")
+}
+
+@test
+fn strip_may_cut_inside_a_grapheme_cluster() {
+  assert Lib.strip_prefix("e\u{301}", "e") == Some("\u{301}")
+}
+
+@test
+fn span_stops_at_the_first_code_point_that_fails() {
+  assert Lib.span("12ab3", CodePoint.is_ascii_digit) == ("12", "ab3")
+  assert Lib.span("ab", CodePoint.is_ascii_digit) == ("", "ab")
+  assert Lib.span("12", CodePoint.is_ascii_digit) == ("12", "")
+  assert Lib.span("", CodePoint.is_ascii_digit) == ("", "")
+  assert Lib.span("éあ👍x", |n| n > 0x7F) == ("éあ👍", "x")
+}
+
+@test
+fn lines_end_with_lf_or_crlf() {
+  assert Lib.lines("a\nb\r\nc") == ["a", "b", "c"]
+  assert Lib.lines("a\n") == ["a"]
+  assert Lib.lines("a\r\n") == ["a"]
+  assert Lib.lines("a\n\n") == ["a", ""]
+  assert Lib.lines("\n") == [""]
+  assert Lib.lines("\r\n") == [""]
+  assert Lib.lines("") == []
+}
+
+@test
+fn a_lone_cr_does_not_end_a_line() {
+  assert Lib.lines("a\rb") == ["a\rb"]
+  assert Lib.lines("a\r") == ["a\r"]
+  assert Lib.lines("a\r\r\nb") == ["a\r", "b"]
+}
+
+@test
+fn words_are_between_runs_of_whitespace() {
+  assert Lib.words("  a  bc\t\nd ") == ["a", "bc", "d"]
+  assert Lib.words("東京\u{3000}大阪") == ["東京", "大阪"]
+  assert Lib.words("a") == ["a"]
+  assert Lib.words(" \n ") == []
+  assert Lib.words("") == []
+}
+
+@test
+fn repeat_joins_copies() {
+  assert Lib.repeat("ab", 3) == "ababab"
+  assert Lib.repeat("ab", 1) == "ab"
+  assert Lib.repeat("ab", 0) == ""
+  assert Lib.repeat("ab", -1) == ""
+  assert Lib.repeat("", 5) == ""
+}
+
+@test
+fn pad_fills_up_to_the_width() {
+  assert Lib.pad_start("7", 3, "0") == "007"
+  assert Lib.pad_end("ab", 4, ".") == "ab.."
+  assert Lib.pad_start("", 2, "0") == "00"
+  assert Lib.pad_start("1234", 3, "0") == "1234"
+  assert Lib.pad_start("123", 3, "0") == "123"
+  assert Lib.pad_start("7", -1, "0") == "7"
+}
+
+@test
+fn pad_counts_characters_and_cuts_a_long_fill() {
+  assert Lib.pad_start("👨‍👩‍👧", 3, "e\u{301}") == "e\u{301}e\u{301}👨‍👩‍👧"
+  assert Lib.pad_start("x", 6, "ab") == "ababax"
+  assert Lib.pad_end("x", 6, "ab") == "xababa"
+  assert Lib.pad_start("x", 6, "") == "x"
+}
+
+@test
+fn trim_removes_one_side() {
+  assert Lib.trim_start(" \u{3000}a b ") == "a b "
+  assert Lib.trim_end(" a b\t\u{3000}") == " a b"
+  assert Lib.trim_start("a") == "a"
+  assert Lib.trim_end("a") == "a"
+  assert Lib.trim_start(" \n") == ""
+  assert Lib.trim_end(" \n") == ""
+  assert Lib.trim_start("") == ""
+  assert Lib.trim_end("") == ""
+  assert Lib.trim_end("a\u{200B}") == "a\u{200B}"
+}
+
+@test
+fn trimming_both_sides_is_trim() {
+  s = "\r\n é 👍\u{2003}"
+  assert Lib.trim_start(Lib.trim_end(s)) == s.trim()
+  assert Lib.trim_end(Lib.trim_start(s)) == s.trim()
+}
+
+@test
+fn long_strings_do_not_use_up_the_stack() {
+  s = Lib.repeat("あb \n", 100000)
+  assert Lib.lines(s).length() == 100000
+  assert Lib.words(s).length() == 100000
+  assert Lib.span(s, |_| True) == (s, "")
+  assert Lib.replace(s, "あ", "a").byte_size() == 400000
+  assert Lib.pad_start("", 200000, "あ").byte_size() == 600000
+}
