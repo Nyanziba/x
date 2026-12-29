@@ -90,6 +90,7 @@ const ACOS_VALUES: List[(Float, Float)] = [
   (0.25, 1.318116071652818),
   (0.4999999999999999, 1.0471975511965979),
   (0.5, 1.0471975511965979),
+  (-0.5, 2.0943951023931957),
   (-0.7, 2.3461938234056494),
   (0.9, 0.45102681179626236),
   (0.975, 0.22407528530181936),
@@ -144,6 +145,18 @@ fn inverse_trigonometric_functions_are_within_a_place() {
 }
 
 @test
+fn acos_decreases_from_pi_to_zero() {
+  # Opposite arguments give supplementary angles. Allow a place for each angle and the sum.
+  List.range(-128, 128).each(|i| {
+    x = Float.from_int(i) / 128.0
+    a = Lib.acos(x)
+    b = Lib.acos(x + 1.0 / 128.0)
+    assert PI >= a && a > b && b >= 0.0
+    assert Float.abs(a + Lib.acos(-x) - PI) <= 3.0 * Support.place(PI)
+  })
+}
+
+@test
 fn atan2_is_within_two_places() {
   wrong = ATAN2_VALUES
     |> List.filter(
@@ -171,6 +184,7 @@ fn trigonometric_functions_at_the_edges() {
   assert Float.is_nan(Lib.cos(-INFINITY))
   assert Float.is_nan(Lib.tan(INFINITY))
   assert Float.is_nan(Lib.asin(1.0000000000000002))
+  assert Float.is_nan(Lib.acos(1.0000000000000002))
   assert Float.is_nan(Lib.acos(-1.0000000000000002))
   assert Lib.asin(-1.0) == -PI / 2.0
   assert Support.is_zero(Lib.acos(1.0), 1.0)
@@ -186,6 +200,10 @@ fn atan2_takes_the_quadrant_from_the_signs() {
   assert Lib.atan2(-0.0, -1.0) == -PI
   assert Lib.atan2(0.0, -0.0) == PI
   assert Lib.atan2(1.0, 0.0) == PI / 2.0
+  assert Support.is_zero(Lib.atan2(1.0, INFINITY), 1.0)
+  assert Support.is_zero(Lib.atan2(-1.0, INFINITY), -1.0)
+  assert Lib.atan2(1.0, -INFINITY) == PI
+  assert Lib.atan2(-1.0, -INFINITY) == -PI
   assert Lib.atan2(INFINITY, INFINITY) == PI / 4.0
   assert Lib.atan2(-INFINITY, -INFINITY) == -2.356194490192345
   assert Float.is_nan(Lib.atan2(0.0 / 0.0, 1.0))
