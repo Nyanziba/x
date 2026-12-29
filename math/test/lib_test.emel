@@ -145,6 +145,18 @@ fn inverse_trigonometric_functions_are_within_a_place() {
 }
 
 @test
+fn acos_decreases_from_pi_to_zero() {
+  # Opposite arguments give supplementary angles. Allow a place for each angle and the sum.
+  List.range(-128, 128).each(|i| {
+    x = Float.from_int(i) / 128.0
+    a = Lib.acos(x)
+    b = Lib.acos(x + 1.0 / 128.0)
+    assert PI >= a && a > b && b >= 0.0
+    assert Float.abs(a + Lib.acos(-x) - PI) <= 3.0 * Support.place(PI)
+  })
+}
+
+@test
 fn atan2_is_within_two_places() {
   wrong = ATAN2_VALUES
     |> List.filter(
