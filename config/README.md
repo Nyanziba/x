@@ -2,6 +2,8 @@
 
 環境変数から型の付いた設定 record を読む．読む変数の名前は record の `Shape`（`Std.Shape`）から決め，値は `Std.Dynamic` の `Decode.from_dynamic_all` で読む．
 
+この例は Emela 0.29.3 以降で動く．
+
 ```emela
 import Std.Dynamic.{Decode}
 import Std.Process.{Process}
@@ -13,7 +15,7 @@ import Redacted.{Redacted}
 type AppConfig(port: Int, debug: Bool, database_url: Redacted[String], log_level: Option[String])
   derive Shaped, Decode
 
-with Process {
+with Process() {
   with DotEnv(path: ".env") {
     config: AppConfig = Config.load("APP_") # fails ConfigError
     serve(config)
@@ -69,7 +71,7 @@ APP_PORT: expected number, found text; APP_DATABASE_URL: is not set
 `DotEnv(path)` は `.env` を読んで `Env` を提供する handler．`with` に入るときに `FileSystem.read_text` で 1 回だけ読む．
 
 - 外側の `Env` にある変数を優先し，`.env` はそこにない変数だけを埋める
-- 外側の `Env` は外側の `with` から取る．同じ `with` に並べた `Env` は見えないので，`with Process { with DotEnv(path: ".env") { ... } }` と入れ子にする
+- 外側の `Env` は外側の `with` から取る．同じ `with` に並べた `Env` は見えないので，`with Process() { with DotEnv(path: ".env") { ... } }` と入れ子にする
 - ファイルがなければ空として扱う．本番で `.env` を置かずに同じプログラムを動かせる
 - `DotEnv.parse(path, text)` で中身だけを読める
 

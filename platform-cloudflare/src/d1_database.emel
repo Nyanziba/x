@@ -2,7 +2,7 @@
 #
 # CloudflareD1 uses the D1 database bound under the name it is given
 # (`with CloudflareD1(binding: "DB")`). CloudflarePlatform has it with `DB`; to use another one,
-# list it after the layer: `with CloudflarePlatform, CloudflareD1(binding: "ANALYTICS") { ... }`.
+# list it after the layer: `with CloudflarePlatform(), CloudflareD1(binding: "ANALYTICS") { ... }`.
 #
 # Statements go to the host and rows come back as JSON text. JSON has no bytes, and Json.to_string
 # writes Binary as base64 text, which D1 would bind as TEXT; so a Binary parameter is turned into

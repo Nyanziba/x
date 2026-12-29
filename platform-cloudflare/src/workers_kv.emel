@@ -2,7 +2,7 @@
 #
 # CloudflareKv uses the KV namespace bound under the name it is given
 # (`with CloudflareKv(binding: "KV")`). CloudflarePlatform has it with `KV`; to use another one,
-# list it after the layer: `with CloudflarePlatform, CloudflareKv(binding: "SESSIONS") { ... }`.
+# list it after the layer: `with CloudflarePlatform(), CloudflareKv(binding: "SESSIONS") { ... }`.
 
 import Kv.{Kv}
 

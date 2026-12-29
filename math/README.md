@@ -2,13 +2,15 @@
 
 80 を 3 回半分にすると，40，20，10 となる．残った量は `80 × 2⁻³`，半分にした回数は `log₂(80 / 10)` で求められる．
 
+この例は Emela 0.29.3 以降で動く．
+
 ```emela
 import Std.Console.{Console}
 import Std.Platform.{Platform}
 import Math
 
 fn main() {
-  with Platform {
+  with Platform() {
     console <- Console
     left = 80.0 * Math.exp2(-3.0)
     console.print_line("left = #{left}")
